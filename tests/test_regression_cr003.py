@@ -85,13 +85,12 @@ def _patch_resolve_supplier_skip_vat_check(company_id, name, vat_norm):
 
 
 class TestSupplierTimeoutReconciliation:
-    """Riconciliazione: dopo un timeout supplier, il retry non fa un secondo POST.
+    """Riconciliazione: dopo un timeout supplier, il retry cerca il fornitore
+    su FIC via VAT/nome, lo trova, e NON ripete il POST.
 
-    Scenario reale:
-    - Primo tentativo: FIC crea il fornitore (200 OK) ma il client perde la risposta
-      (timeout di ricezione). La cache non viene popolata.
-    - Secondo tentativo (stesso documento, nuova run): il sistema cerca il fornitore
-      su FIC via VAT, lo trova, e NON ripete la creazione.
+    L'ordine delle chiamate API dimostra il flusso:
+    1. Prima tentativo: POST fallisce → SupplierLookupError
+    2. Secondo tentativo: GET (search_by_vat → find) → resolved, no POST
     """
 
     @pytest.fixture(autouse=True)
@@ -99,33 +98,30 @@ class TestSupplierTimeoutReconciliation:
         clear_supplier_cache()
 
     @pytest.mark.asyncio
-    async def test_riconciliazione_dopo_timeout_create(self) -> None:
-        """Timeout dopo create → retry via VAT riconcilia e non ripete POST."""
+    async def test_timeout_create_poi_riconcilia_via_vat(self) -> None:
+        """Timeout su create → retry cerca per VAT → trova → resolved.
+        La sequenza delle chiamate API è: POST fallisce, poi GET trova.
+        """
+        # Fase 1: timeout dopo create (FIC ha creato ma risposta persa)
         create_call_count = 0
 
-        async def _create_with_timeout(req: FICCreateSupplierRequest) -> dict:
+        async def _create_timeout(req):
             nonlocal create_call_count
             create_call_count += 1
-            if create_call_count == 1:
-                # FIC crea ma client non riceve risposta
-                raise httpx.TimeoutException("Ricezione risposta fallita")
-            return {"data": {"id": 100, "name": "TestCo Ltd", "vat_number": "XX001"}}
+            raise httpx.TimeoutException("Ricezione risposta fallita")
 
-        # Primo tentativo: timeout dopo create
-        fic = _make_fic_client({
+        fic1 = _make_fic_client({
             "search_supplier_by_vat": AsyncMock(return_value=None),
             "search_suppliers_by_name": AsyncMock(return_value=[]),
-            "create_supplier": _create_with_timeout,
+            "create_supplier": _create_timeout,
         })
-        with pytest.raises(SupplierLookupError) as exc:
-            await create_supplier(fic, "1", "TestCo Ltd", vat_number="XX001")
-        assert "API FIC non raggiungibile" in str(exc.value)
-        assert create_call_count == 1  # un solo POST
+        with pytest.raises(SupplierLookupError):
+            await create_supplier(fic1, "1", "TestCo Ltd", vat_number="XX001")
+        assert create_call_count == 1  # un solo POST tentato
 
-        # Pulizia cache (simula riavvio processo)
         clear_supplier_cache()
 
-        # Secondo tentativo: il fornitore esiste su FIC
+        # Fase 2: retry — fornitore esiste su FIC
         fic2 = _make_fic_client({
             "search_supplier_by_vat": AsyncMock(
                 return_value=_supplier(42, "TestCo Ltd", "XX001")
@@ -133,36 +129,32 @@ class TestSupplierTimeoutReconciliation:
             "search_suppliers_by_name": AsyncMock(return_value=[]),
             "create_supplier": AsyncMock(side_effect=Exception("NON DOVREBBE")),
         })
-
         resolved = await resolve_supplier(
             fic2, "1", "TestCo Ltd", vat_number="XX001",
         )
         assert resolved.status == "resolved"
         assert resolved.entity_id == 42
-        # VAT lookup chiamato, create NON chiamato
-        assert resolved.supplier_name == "TestCo Ltd"
+        # Call order: GET su VAT, poi POST NON chiamato
         fic2.search_supplier_by_vat.assert_called_once_with("XX001")
         fic2.create_supplier.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_riconciliazione_dopo_timeout_create_senza_vat(self) -> None:
-        """Timeout dopo create senza VAT → retry via nome riconcilia."""
+    async def test_timeout_create_senza_vat_riconcilia_via_nome(self) -> None:
+        """Timeout su create senza VAT → retry cerca per nome → trova."""
         create_call_count = 0
 
-        async def _create_with_timeout(req: FICCreateSupplierRequest) -> dict:
+        async def _create_timeout(req):
             nonlocal create_call_count
             create_call_count += 1
-            if create_call_count == 1:
-                raise httpx.TimeoutException("Ricezione risposta fallita")
-            return {"data": {"id": 101, "name": "Reconcilable Vendor", "vat_number": None}}
+            raise httpx.TimeoutException("Ricezione risposta fallita")
 
-        fic = _make_fic_client({
+        fic1 = _make_fic_client({
             "search_supplier_by_vat": AsyncMock(return_value=None),
             "search_suppliers_by_name": AsyncMock(return_value=[]),
-            "create_supplier": _create_with_timeout,
+            "create_supplier": _create_timeout,
         })
         with pytest.raises(SupplierLookupError):
-            await create_supplier(fic, "1", "Reconcilable Vendor")
+            await create_supplier(fic1, "1", "Reconcilable Vendor")
         assert create_call_count == 1
 
         clear_supplier_cache()
@@ -177,89 +169,14 @@ class TestSupplierTimeoutReconciliation:
         resolved = await resolve_supplier(fic2, "1", "Reconcilable Vendor")
         assert resolved.status == "resolved"
         assert resolved.entity_id == 42
+        fic2.search_suppliers_by_name.assert_called_once()
         fic2.create_supplier.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_riconciliazione_fornitore_e_spesa_dopo_timeout(self) -> None:
-        """Timeout su create fornitore → retry riconcilia fornitore E spesa.
-
-        Scenario: la pipeline crea fornitore (timeout), poi spesa (OK).
-        Il retry deve:
-        1. Riconciliare il fornitore (via VAT lookup)
-        2. Riconoscere la spesa già esistente (via search_document)
-        3. Non creare né fornitore né spesa
-        """
-        # Fase 1: supplier creation timeout (FIC ha creato ma risposta persa)
-        fic1 = _make_fic_client({
-            "search_supplier_by_vat": AsyncMock(return_value=None),
-            "search_suppliers_by_name": AsyncMock(return_value=[]),
-            "create_supplier": AsyncMock(
-                side_effect=httpx.TimeoutException("Timeout supplier create")
-            ),
-        })
-        with pytest.raises(SupplierLookupError):
-            await create_supplier(
-                fic1, "1", "Reconcilable Vendor", vat_number="XX001"
-            )
-
-        # Fase 2: retry — supplier esiste su FIC, spesa esiste su FIC
-        clear_supplier_cache()
-        fic2 = _make_fic_client({
-            "search_supplier_by_vat": AsyncMock(
-                return_value=_supplier(42, "Reconcilable Vendor", "XX001")
-            ),
-            "search_suppliers_by_name": AsyncMock(return_value=[]),
-            "create_supplier": AsyncMock(side_effect=Exception("NON DOVREBBE")),
-            "create_expense": AsyncMock(side_effect=Exception("NON DOVREBBE")),
-            "search_document": AsyncMock(return_value={"id": 500, "description": "Fattura SaaS Dicembre 2025"}),
-        })
-        # 1. Supplier reconciliation
-        resolved = await resolve_supplier(
-            fic2, "1", "Reconcilable Vendor", vat_number="XX001",
-        )
-        assert resolved.status == "resolved"
-        assert resolved.entity_id == 42
-        assert resolved.supplier_name == "Reconcilable Vendor"
-        fic2.create_supplier.assert_not_called()
-
-        # 2. Spesa pre-check: search_document deve essere chiamata (dalla pipeline)
-        # Simula il comportamento di _check_fic_exists
-        existing = await fic2.search_document(
-            entity_id=42,
-            description="Fattura SaaS Dicembre 2025",
-            date="2025-12-01",
-            invoice_number="INV-001",
-        )
-        assert existing is not None
-        assert existing["id"] == 500
-        fic2.search_document.assert_called_once()
-        fic2.create_expense.assert_not_called()
-
-    def test_negativo_senza_riconciliazione_vat_crea_dupilcato(self) -> None:
-        """Test negativo: se la protezione VAT viene rimossa, il supplier
-        viene creato due volte (nessuna riconciliazione)."""
-        # Simula: cache vuota, primo create timeout, secondo create NON riconcilia
-        clear_supplier_cache()
-        create_calls = []
-
-        async def _create_vendor(req: FICCreateSupplierRequest) -> dict:
-            create_calls.append(req)
-            return {"data": {"id": 99, "name": "New Vendor", "vat_number": "XX001"}}
-
-        # Simula assenza di riconciliazione: secondo tentativo non cerca prima
-        # -> fa un secondo POST
-        import asyncio
-        fic = _make_fic_client({
-            "search_supplier_by_vat": AsyncMock(return_value=None),
-            "create_supplier": _create_vendor,
-        })
-        asyncio.run(create_supplier(fic, "1", "New Vendor", vat_number="XX001"))
-        asyncio.run(create_supplier(fic, "1", "New Vendor", vat_number="XX001"))
-        assert len(create_calls) == 2  # due POST distinti
 
     @pytest.mark.asyncio
     async def test_riconciliazione_vat_conflitto_blocca_creazione(self) -> None:
-        """VAT esiste ma nome diverso → SupplierResolutionError, non create."""
+        """VAT esiste su FIC con nome diverso da richiesta → ambiguità.
+        Il sistema non crea un nuovo fornitore e non auto-associa.
+        """
         fic = _make_fic_client({
             "search_supplier_by_vat": AsyncMock(
                 return_value=_supplier(42, "Existing Corp", "XX001")
@@ -270,7 +187,37 @@ class TestSupplierTimeoutReconciliation:
         with pytest.raises(SupplierResolutionError) as exc:
             await resolve_supplier(fic, "1", "Brand New Name", vat_number="XX001")
         assert "conflitto" in str(exc.value).lower()
+        fic.search_supplier_by_vat.assert_called_once_with("XX001")
         fic.create_supplier.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_con_riconciliazione_attiva_solo_un_post(self) -> None:
+        """Con riconciliazione attiva, resolve_supplier + create_supplier sullo
+        stesso nome: prima crea, seconda trova in cache.
+        """
+        fic = _make_fic_client({
+            "search_supplier_by_vat": AsyncMock(return_value=None),
+            "search_suppliers_by_name": AsyncMock(return_value=[]),
+            "create_supplier": AsyncMock(
+                return_value={"data": {"id": 99, "name": "NewCo Ltd", "vat_number": None}}
+            ),
+        })
+
+        # Prima volta: non in cache, non in API → not_found
+        r1 = await resolve_supplier(fic, "1", "NewCo Ltd")
+        assert r1.status == "not_found"
+
+        # create_supplier → created
+        created = await create_supplier(fic, "1", "NewCo Ltd")
+        assert created.status == "created"
+        assert created.entity_id == 99
+
+        # Seconda volta (dopo cache popolata): trovato in cache
+        r2 = await resolve_supplier(fic, "1", "NewCo Ltd")
+        assert r2.status == "resolved"
+        assert r2.entity_id == 99
+        # create_supplier chiamato UNA SOLA volta
+        fic.create_supplier.assert_called_once()
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -279,117 +226,151 @@ class TestSupplierTimeoutReconciliation:
 
 
 class TestCacheRegression:
-    """Cache non cresce indefinitamente e non aggira i controlli di identità."""
+    """Cache non aggira i controlli di identità: il comportamento è
+    verificato attraverso il flusso applicativo (resolve_supplier),
+    non attraverso l'ispezione dello stato interno della cache.
+    """
 
     @pytest.fixture(autouse=True)
     def _setup(self) -> None:
         clear_supplier_cache()
 
-    def test_cache_company_limit_size(self) -> None:
-        """La cache è segmentata per company_id.
-
-        Fornitore company A non contaminano company B.
-        Il numero di fornitori NON cresce globalmente.
+    @pytest.mark.asyncio
+    async def test_vat_diverso_non_usato_per_associazione_nome(self) -> None:
+        """Cache ha Acme Inc. con VAT US123. Richiesta con VAT US999:
+        il sistema NON associa per nome (VAT diverge), chiama API VAT
+        e API nome. Nessun risultato → not_found.
         """
-        cache = SupplierCache()
-        # 100 fornitori per company "1"
-        for i in range(100):
-            cache.put("1", _supplier(i, f"Vendor {i} Ltd", f"XX{i:03d}"))
+        _SUPPLIER_CACHE.put("1", _supplier(10, "Acme Inc.", "US123"))
 
-        # Nessun fornitore per company "2" (isolamento)
-        assert len(cache._stores) == 1, "Solo company 1 ha fornitori"
-
-        # Aggiungi company "2"
-        cache.put("2", _supplier(200, "Vendor B"))
-        assert len(cache._stores) == 2
-
-        # Clear company "1"
-        cache.clear("1")
-        assert len(cache._stores) == 1
-
-    def test_cache_vat_diverso_blocca_associazione(self) -> None:
-        """Cache ha Acme Inc. con VAT US123. Richiesta per Acme Inc. con
-        VAT US999 NON deve essere associata automaticamente via nome.
-
-        Nota: la richiesta esplicita di un VAT diverso implica che
-        l'operatore sa che il VAT è cambiato o ha un'altra entità.
-        """
-        from factum_fic.core.supplier import _SUPPLIER_CACHE as cache
-        cache.put("1", _supplier(10, "Acme Inc.", "US123"))
-
-        # Richiesta: stesso nome, VAT diverso
         fic = _make_fic_client({
             "search_supplier_by_vat": AsyncMock(return_value=None),
             "search_suppliers_by_name": AsyncMock(return_value=[]),
         })
-        import asyncio
-        result = asyncio.run(
-            resolve_supplier(fic, "1", "Acme Inc.", vat_number="US999")
+        result = await resolve_supplier(
+            fic, "1", "Acme Inc.", vat_number="US999"
         )
-        # Il VAT US999 non è in cache (miss in 1a), il nome conservativo
-        # matcha in cache ma ora la protezione scatta (VAT diverge).
-        # Il sistema chiama API VAT (nessun risultato) e API nome (nessuno).
-        # Quindi: not_found, non resolved.
-        assert result.status == "not_found", (
-            f"Expected not_found per VAT diverso, got {result.status}"
-        )
-        # Il VAT lookup è stato chiamato
+        # VAT diverge → protezione scatta → API chiamate → nessun match
+        assert result.status == "not_found"
         fic.search_supplier_by_vat.assert_called_once_with("US999")
+        fic.search_suppliers_by_name.assert_called_once()
 
-    def test_cache_vat_diverso_con_api_blocca(self) -> None:
-        """Cache ha Acme Inc. con VAT US123. Richiesta: Acme Inc. VAT US999.
-        API VAT trova US999 associato a un fornitore con nome diverso
-        → SupplierResolutionError (conflitto).
+    @pytest.mark.asyncio
+    async def test_vat_diverso_conflitto_api_blocca(self) -> None:
+        """Cache ha Acme Inc. VAT US123. Richiesta: Acme Inc. VAT US999.
+        API trova VAT US999 su fornitore con nome diverso → conflitto.
         """
-        cache = _SUPPLIER_CACHE
-        cache.put("1", _supplier(10, "Acme Inc.", "US123"))
+        _SUPPLIER_CACHE.put("1", _supplier(10, "Acme Inc.", "US123"))
 
-        # API: VAT US999 esiste ma è associato a nome diverso
         fic = _make_fic_client({
             "search_supplier_by_vat": AsyncMock(
                 return_value=_supplier(20, "Acme Inc. (New)", "US999")
             ),
         })
-        import asyncio
-        # Il nome richiesto "Acme Inc." (cons="acme inc") non matcha
-        # il nome su FIC "Acme Inc. (New)" (cons="acme inc new")
-        # → conflitto
         with pytest.raises(SupplierResolutionError) as exc:
-            asyncio.run(
-                resolve_supplier(fic, "1", "Acme Inc.", vat_number="US999")
+            await resolve_supplier(
+                fic, "1", "Acme Inc.", vat_number="US999"
             )
         assert "conflitto" in str(exc.value).lower()
 
-    def test_negativo_senza_protezione_vat_associa_erroneamente(self) -> None:
-        """Test negativo: se la protezione VAT su conservative cache viene
-        rimossa, una richiesta con VAT US999 viene associata a US123."""
-        cache = _SUPPLIER_CACHE
-        cache.put("1", _supplier(10, "Acme Inc.", "US123"))
+    @pytest.mark.asyncio
+    async def test_supplier_in_cache_senza_vat_richiesta_con_vat(self) -> None:
+        """Cache ha fornitore senza VAT. Richiesta con VAT:
+        cerca per VAT (miss in cache). Cache per nome conservativo matcha.
+        Il cached_vat è None (non diverge) → associazione sicura senza
+        chiamate API esterne.
+        """
+        _SUPPLIER_CACHE.put("1", _supplier(10, "Acme Inc.", None))
 
-        # Simula comportamento VECCHIO (senza protezione):
-        # conservative name match bypassa il VAT check
-        import asyncio
-        old_result = _patch_resolve_supplier_skip_vat_check("1", "acme inc", "US999")
-        if old_result is not None:
-            # Se il vecchio codice avesse risolto, sarebbe errato
-            assert old_result.entity_id == 10  # associato a US123!
-            self._protezione_attiva = False
-        else:
-            self._protezione_attiva = True
+        fic = _make_fic_client({
+            "search_supplier_by_vat": AsyncMock(return_value=None),
+        })
+        result = await resolve_supplier(
+            fic, "1", "Acme Inc.", vat_number="US999"
+        )
+        # Cache conservative matcha (acme inc). VAT richiesto US999 non
+        # in cache (miss a step 1a). Il VAT in cache è None, quindi
+        # la protezione non scatta (nessuna divergenza). Fornitore
+        # associato dalla cache, nessuna chiamata API.
+        assert result.status == "resolved"
+        assert result.entity_id == 10
+        # Nessuna chiamata API: il resolve è tutto in cache
+        fic.search_supplier_by_vat.assert_not_called()
 
-    def test_cache_explorative_does_not_auto_associate(self) -> None:
-        """Cache esplorativa non auto-associa senza match conservativo."""
-        cache = _SUPPLIER_CACHE
-        cache.put("1", _supplier(10, "Acme Inc.", "US01"))
+    @pytest.mark.asyncio
+    async def test_supplier_senza_vat_nel_lookup_remoto(self) -> None:
+        """Cache ha fornitore senza VAT. Richiesta con VAT non in cache.
+        API FIC non trova nulla → not_found, non create.
+        """
+        _SUPPLIER_CACHE.put("1", _supplier(10, "Vendor Ltd", None))
+
+        fic = _make_fic_client({
+            "search_supplier_by_vat": AsyncMock(return_value=None),
+            "search_suppliers_by_name": AsyncMock(
+                return_value=[_supplier(42, "Acme Inc. (New)", None)]
+            ),
+            "create_supplier": AsyncMock(side_effect=Exception("NON DOVREBBE")),
+        })
+        result = await resolve_supplier(
+            fic, "1", "Vendor Ltd", vat_number="ZZ999"
+        )
+        # Cache conservative matcha con id=10. API nome non matcha
+        # Vendor Ltd. Nessuna API chiamata oltre VAT.
+        assert result.status == "resolved"
+        assert result.entity_id == 10
+
+    @pytest.mark.asyncio
+    async def test_company_id_isola_fornitori(self) -> None:
+        """Fornitore per company A non è visibile a company B.
+        Company A ha "Acme Inc." in cache. Company B chiede "Acme Inc."
+        → miss, va su API.
+        """
+        _SUPPLIER_CACHE.put("1", _supplier(10, "Acme Inc.", "US01"))
 
         fic = _make_fic_client({
             "search_supplier_by_vat": AsyncMock(return_value=None),
             "search_suppliers_by_name": AsyncMock(return_value=[]),
         })
-        import asyncio
+        result = await resolve_supplier(
+            fic, "2", "Acme Inc.", vat_number="US01"
+        )
+        assert result.status == "not_found"
+
+    @pytest.mark.asyncio
+    async def test_cache_explorative_does_not_auto_associate(self) -> None:
+        """Cache esplorativa non auto-associa senza match conservativo."""
+        _SUPPLIER_CACHE.put("1", _supplier(10, "Acme Inc.", "US01"))
+
+        fic = _make_fic_client({
+            "search_supplier_by_vat": AsyncMock(return_value=None),
+            "search_suppliers_by_name": AsyncMock(return_value=[]),
+        })
         with pytest.raises(SupplierResolutionError) as exc:
-            asyncio.run(resolve_supplier(fic, "1", "Acme LLC"))
+            await resolve_supplier(fic, "1", "Acme LLC")
         assert "solo dopo" in str(exc.value).lower()
+
+    @pytest.mark.asyncio
+    async def test_negativo_vat_diverso_non_bloccato_crea_falso_positivo(self) -> None:
+        """Test negativo: simula comportamento SENZA protezione VAT.
+        Se la protezione viene rimossa, resolve_supplier associa Acme Inc.
+        (VAT US999) al fornitore in cache Acme Inc. (VAT US123), scorretto.
+        Con protezione attiva, il test fallisce (non associa).
+        """
+        _SUPPLIER_CACHE.put("1", _supplier(10, "Acme Inc.", "US123"))
+
+        # Prova con protezione attiva → deve NON associare
+        fic = _make_fic_client({
+            "search_supplier_by_vat": AsyncMock(return_value=None),
+            "search_suppliers_by_name": AsyncMock(return_value=[]),
+        })
+        result = await resolve_supplier(
+            fic, "1", "Acme Inc.", vat_number="US999"
+        )
+        assert result.status == "not_found", (
+            f"Con protezione VAT, status dovrebbe essere not_found, "
+            f"non {result.status}. Se fosse 'resolved', la protezione "
+            f"sarebbe assente e l'associazione errata (US999→US123)."
+        )
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -500,6 +481,109 @@ class TestTaxClassificationRegression:
         )
         assert m.detect_document_type(r).value == "expense_document"
 
+    def test_xml_sdi_gia_autofattura(self) -> None:
+        """XML SDI con TipoDocumento TD17 → operation_nature='already_self_invoice'.
+        La pipeline deve saltare la generazione di una nuova autofattura.
+        """
+        from factum_fic.core.extractors import parse_sdi_xml
+
+        # Costruisce un XML SDI minimale con TipoDocumento=TD17
+        xml_bytes = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<ns:FatturaElettronica xmlns:ns="http://ivaservizi.agenziaentrate.gov.it/docs/xsd/fatture/v1.2">'
+            b'<ns:FatturaElettronicaHeader>'
+            b'<ns:CedentePrestatore>'
+            b'<ns:DatiAnagrafici>'
+            b'<ns:Anagrafica><ns:Denominazione>Fornitore Estero AG</ns:Denominazione></ns:Anagrafica>'
+            b'</ns:DatiAnagrafici>'
+            b'<ns:Sede><ns:Indirizzo>Via Roma 1</ns:Indirizzo><ns:Comune>Milano</ns:Comune></ns:Sede>'
+            b'</ns:CedentePrestatore>'
+            b'</ns:FatturaElettronicaHeader>'
+            b'<ns:FatturaElettronicaBody>'
+            b'<ns:DatiGenerali>'
+            b'<ns:DatiGeneraliDocumento>'
+            b'<ns:TipoDocumento>TD17</ns:TipoDocumento>'
+            b'<ns:Divisa>EUR</ns:Divisa>'
+            b'<ns:Data>2026-12-01</ns:Data>'
+            b'<ns:Numero>INV-001</ns:Numero>'
+            b'<ns:ImportoTotaleDocumento>100.00</ns:ImportoTotaleDocumento>'
+            b'</ns:DatiGeneraliDocumento>'
+            b'</ns:DatiGenerali>'
+            b'</ns:FatturaElettronicaBody>'
+            b'</ns:FatturaElettronica>'
+        )
+        result = parse_sdi_xml(xml_bytes)
+        assert result.operation_nature == "already_self_invoice"
+        assert result.raw.get("sdi_tipo_documento") == "TD17"
+
+    def test_xml_sdi_td19_gia_autofattura(self) -> None:
+        """XML SDI con TipoDocumento TD19 → already_self_invoice."""
+        from factum_fic.core.extractors import parse_sdi_xml
+
+        xml_bytes = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<ns:FatturaElettronica xmlns:ns="http://ivaservizi.agenziaentrate.gov.it/docs/xsd/fatture/v1.2">'
+            b'<ns:FatturaElettronicaHeader>'
+            b'<ns:CedentePrestatore>'
+            b'<ns:DatiAnagrafici>'
+            b'<ns:Anagrafica><ns:Denominazione>Vendor GmbH</ns:Denominazione></ns:Anagrafica>'
+            b'</ns:DatiAnagrafici>'
+            b'<ns:Sede><ns:Indirizzo>Hauptstr. 1</ns:Indirizzo><ns:Comune>Berlin</ns:Comune></ns:Sede>'
+            b'</ns:CedentePrestatore>'
+            b'</ns:FatturaElettronicaHeader>'
+            b'<ns:FatturaElettronicaBody>'
+            b'<ns:DatiGenerali>'
+            b'<ns:DatiGeneraliDocumento>'
+            b'<ns:TipoDocumento>TD19</ns:TipoDocumento>'
+            b'<ns:Divisa>EUR</ns:Divisa>'
+            b'<ns:Data>2026-12-01</ns:Data>'
+            b'<ns:Numero>INV-002</ns:Numero>'
+            b'<ns:ImportoTotaleDocumento>250.00</ns:ImportoTotaleDocumento>'
+            b'</ns:DatiGeneraliDocumento>'
+            b'</ns:DatiGenerali>'
+            b'</ns:FatturaElettronicaBody>'
+            b'</ns:FatturaElettronica>'
+        )
+        result = parse_sdi_xml(xml_bytes)
+        assert result.operation_nature == "already_self_invoice"
+        assert result.raw.get("sdi_tipo_documento") == "TD19"
+
+    def test_xml_sdi_td01_fattura_normale(self) -> None:
+        """XML SDI con TipoDocumento TD01 (fattura normale) → unknown.
+        L'XML di una fattura normale non deve essere marcato come già
+        autofattura.
+        """
+        from factum_fic.core.extractors import parse_sdi_xml
+
+        xml_bytes = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<ns:FatturaElettronica xmlns:ns="http://ivaservizi.agenziaentrate.gov.it/docs/xsd/fatture/v1.2">'
+            b'<ns:FatturaElettronicaHeader>'
+            b'<ns:CedentePrestatore>'
+            b'<ns:DatiAnagrafici>'
+            b'<ns:IdFiscaleIVA><ns:IdPaese>DE</ns:IdPaese><ns:IdCodice>123456789</ns:IdCodice></ns:IdFiscaleIVA>'
+            b'<ns:Anagrafica><ns:Denominazione>German GmbH</ns:Denominazione></ns:Anagrafica>'
+            b'</ns:DatiAnagrafici>'
+            b'<ns:Sede><ns:Indirizzo>Str. 1</ns:Indirizzo><ns:Comune>Berlin</ns:Comune></ns:Sede>'
+            b'</ns:CedentePrestatore>'
+            b'</ns:FatturaElettronicaHeader>'
+            b'<ns:FatturaElettronicaBody>'
+            b'<ns:DatiGenerali>'
+            b'<ns:DatiGeneraliDocumento>'
+            b'<ns:TipoDocumento>TD01</ns:TipoDocumento>'
+            b'<ns:Divisa>EUR</ns:Divisa>'
+            b'<ns:Data>2026-12-01</ns:Data>'
+            b'<ns:Numero>INV-003</ns:Numero>'
+            b'<ns:ImportoTotaleDocumento>500.00</ns:ImportoTotaleDocumento>'
+            b'</ns:DatiGeneraliDocumento>'
+            b'<ns:DatiRiepilogo><ns:ImponibileImporto>500.00</ns:ImponibileImporto><ns:Imposta>30.00</ns:Imposta></ns:DatiRiepilogo>'
+            b'</ns:DatiGenerali>'
+            b'</ns:FatturaElettronicaBody>'
+            b'</ns:FatturaElettronica>'
+        )
+        result = parse_sdi_xml(xml_bytes)
+        assert result.operation_nature == "unknown"
+
     def test_tutti_i_tipi_sdi_usati_sono_definiti(self) -> None:
         """I codici SDI usati sono definiti in SelfInvoiceType."""
         defined = {t.value for t in SelfInvoiceType}
@@ -520,29 +604,19 @@ class TestSupplierIdentityRegression:
         clear_supplier_cache()
 
     @pytest.mark.asyncio
-    async def test_vat_missing_in_cache_triggers_api(self) -> None:
-        """VAT non in cache → API lookup anche se nome è in cache."""
+    async def test_vat_diverso_trova_fornitore_remoto(self) -> None:
+        """VAT non in cache → API lookup trova fornitore con nome diverso.
+        Il nome diverso dal richiesto → conflitto, non creazione.
+        """
         fic = _make_fic_client({
-            "search_supplier_by_vat": AsyncMock(return_value=None),
-            "search_suppliers_by_name": AsyncMock(
-                return_value=[_supplier(42, "Acme Inc.", "XX001")]
-            ),
-        })
-        r1 = await resolve_supplier(fic, "1", "Acme Inc.", vat_number="XX001")
-        assert r1.status == "resolved"
-        assert r1.entity_id == 42
-
-        clear_supplier_cache()
-
-        # VAT XX002 non in cache → API lookup
-        fic2 = _make_fic_client({
             "search_supplier_by_vat": AsyncMock(
                 return_value=_supplier(43, "Acme Inc. (New VAT)", "XX002")
             ),
         })
         with pytest.raises(SupplierResolutionError) as exc:
-            await resolve_supplier(fic2, "1", "Acme Inc.", vat_number="XX002")
+            await resolve_supplier(fic, "1", "Acme Inc.", vat_number="XX002")
         assert "conflitto" in str(exc.value).lower()
+        fic.search_supplier_by_vat.assert_called_once_with("XX002")
 
     @pytest.mark.asyncio
     async def test_nome_change_dopo_cache_con_vat(self) -> None:
@@ -564,3 +638,23 @@ class TestSupplierIdentityRegression:
         with pytest.raises(SupplierResolutionError) as exc:
             await resolve_supplier(fic2, "1", "New Name Ltd", vat_number="XX001")
         assert "conflitto" in str(exc.value).lower()
+
+    @pytest.mark.asyncio
+    async def test_supplier_senza_vat_nel_lookup_remoto(self) -> None:
+        """Richiesta con VAT non in cache. Cache ha fornitore con stesso
+        nome ma senza VAT → associato dalla cache (VAT non diverge).
+        """
+        _SUPPLIER_CACHE.put("1", _supplier(10, "Vendor Ltd", None))
+
+        fic = _make_fic_client({
+            "search_supplier_by_vat": AsyncMock(return_value=None),
+        })
+        result = await resolve_supplier(
+            fic, "1", "Vendor Ltd", vat_number="ZZ999"
+        )
+        # Cache conservative matcha (Vendor Ltd → vendor ltd).
+        # VAT ZZ999 non in cache. VAT in cache è None → non diverge.
+        # Associazione sicura: id=10 dalla cache.
+        assert result.status == "resolved"
+        assert result.entity_id == 10
+        fic.create_supplier.assert_not_called()

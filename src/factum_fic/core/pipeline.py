@@ -1081,7 +1081,17 @@ async def _pipeline_body(
         return pipeline_result
 
     # ── Autofattura SDI (reverse charge / acquisto estero) ────────────────
-    if (
+    # Se l'XML SDI importato contiene già un'autofattura (TD16/TD17/TD18/TD19
+    # nel TipoDocumento originale), salta la generazione: il documento è già
+    # un'autofattura SDI, non serve generarne un'altra.
+    if (result.operation_nature or "unknown") == "already_self_invoice":
+        logger.info(
+            "⏭️ XML SDI già autofattura (TipoDocumento=%s): salto generazione "
+            "per spesa %d",
+            result.raw.get("sdi_tipo_documento", "?"),
+            expense_id,
+        )
+    elif (
         expense.is_autofattura
         and settings.fic_generate_self_invoice
         and expense_id is not None
