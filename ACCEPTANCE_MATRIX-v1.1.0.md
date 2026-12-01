@@ -12,9 +12,9 @@ gestiti senza perdita di dati né stati zombie.
 | A2 | **POST fornitore → timeout** | `SupplierLookupError` → stato PENDING, ritentabile | `test_create_api_timeout` | Non terminale, riprova al ciclo successivo |
 | A3 | **POST fornitore → 422** (dati invalidi) | `SupplierResolutionError` → FAILED + `da_verificare/` | — | Bloccante: revisione manuale |
 | A4 | **POST spesa → 201** | `RECORDED` | `test_full_success_no_pending` | Cache, coda, file spostato |
-| A5 | **POST spesa → 429** (rate limit) | `PENDING` + `network_delay` | — | Non terminale, riprova |
-| A6 | **POST spesa → 5xx** (server error) | `PENDING` + `network_delay` | — | Non terminale, riprova |
-| A7 | **POST spesa → timeout (>120s)** | `PENDING` + `network_delay` | `test_timeout_create_poi_riconcilia_via_vat` | Pipeline timeout = PENDING |
+| A5 | **POST spesa → 429** (rate limit) | `PENDING` + `network_delay` | — | Non terminale; `except httpx.HTTPStatusError` con 429 → PENDING |
+| A6 | **POST spesa → 5xx** (server error) | `PENDING` + `network_delay` | — | Non terminale; 5xx dopo retry → PENDING, non FAILED |
+| A7 | **POST spesa → timeout/rete** | `PENDING` + `network_delay` | — | Non terminale; `httpx.TimeoutException/ConnectError` → PENDING. Pattern analogo a A2 (fornitore) ma senza test dedicato — verifica implicita via test suite supplier |
 | A8 | **POST autofattura → 201** | `RECORDED` + `self_invoice_id` | `test_full_success_no_pending` | Coda completa |
 | A9 | **POST autofattura → 422** | `PARTIAL` + `SELF_INVOICE_PENDING` | `test_pending_state_on_failure` | Terminale per SDI, spesa OK |
 | A10 | **POST autofattura → 401** | `PARTIAL` + `SELF_INVOICE_PENDING` | — | Come 422: auth separato |
@@ -28,6 +28,8 @@ gestiti senza perdita di dati né stati zombie.
 | A18 | **SDI XML con TD17 esistente** | `RECORDED` + `already_self_invoice` | `test_xml_sdi_gia_autofattura` | Nessuna duplicazione |
 | A19 | **Cache esplorativa: 1 candidato solo non-conservative** | FAILED + `supplier_ambiguous` | `test_only_explorative_overlap_raises_ambiguity` | Suffisso non basta |
 | A20 | **Cache esplorativa: 2+ candidati** | FAILED + `supplier_ambiguous` | `test_cache_explorative_two_candidates_ambiguous` | Ambiguità bloccante |
+| A21 | **`riprova-autofatture` — spesa non è `self_invoice`** | Sospeso (verifica manuale) | — | Guardia v1.1.0: tipo != "self_invoice" → skip, non ritentare |
+| A22 | **`riprova-autofatture` — spesa già trasmessa SDI** | Sospeso (verifica manuale) | — | Guardia v1.1.0: ei_data_sent_date non null → skip |
 
 ### Legenda stati FIC
 

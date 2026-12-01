@@ -1,5 +1,20 @@
 # Release v1.1.0 — Correttivo normativo + Sicurezza fiscale + Robustezza
 
+## ⚠️ Avviso per utenti di versioni precedenti
+
+**Se hai usato factum-fic v0.1.0 o v0.2.0**, alcune autofatture generate
+potrebbero essere classificate TD18 (beni intracomunitari) al posto di TD17
+(servizi). Verifica le autofatture già trasmesse e, se necessario, annullale
+e rigenerale.
+
+La classificazione corretta è stata introdotta in v0.1.1 e consolidata in v1.1.0:
+- TD17 = servizi da non residente (art. 7 DPR 633/72) — anche intra-UE
+- TD18 = beni intracomunitari (art. 41 DL 331/95)
+- TD19 = beni art. 17 c.2 (subappalto/cantieri edili)
+
+Chi passa direttamente a v1.1.0 partendo da una versione pre-0.1.1
+deve verificare le autofatture storiche.
+
 ## Riepilogo
 
 Versione che corregge un errore normativo nel mapping N6.x, aggiunge
@@ -13,7 +28,8 @@ defaultare silenziosamente.
 
 - **Rimosso mapping N6.x → operation_nature** — I codici Natura N6.1
   (rottami), N6.2 (oro), N6.3 (subappalto edile) non hanno correlazione
-  con la classificazione SDI autofattura. Errore corretto.
+  con la classificazione SDI autofattura. Mapping introdotto e rimosso
+  durante lo sviluppo della release, mai presente in una versione pubblicata.
 - **Estratto `sdi_tipo_documento` dall'XML SDI originale** — Se il file
   contiene già un'autofattura (TD16-TD19), `operation_nature` viene
   impostato a `already_self_invoice` e la generazione automatica viene
@@ -47,6 +63,13 @@ defaultare silenziosamente.
 - **Rimossa euristica nomi vendor in `detect_document_type`** — I nomi
   (`aws`, `amazon`, `github`, …) non bastano per decidere la residenza
   fiscale.
+- **POST spesa: errori transitori → PENDING** — Rate limit (429), errori
+  5xx e timeout di rete dopo retry automatici non generano più FAILED
+  terminale. Il file resta in `da_elaborare/` per il ciclo successivo.
+- **`riprova-autofatture` guardia di sicurezza** — Se la spesa remota
+  non è più di tipo `self_invoice` o è già stata trasmessa via SDI
+  (`ei_data_sent_date` non null), il recupero automatico viene sospeso
+  e richiede verifica manuale.
 
 ## Test
 
@@ -58,7 +81,8 @@ defaultare silenziosamente.
 
 ## Crediti
 
-- @devcaiada — review CR-004/CR-005
+- @devcaiada — contributo originale sulla gestione anagrafiche fornitori
+  (matching conservative/explorative, cache con doppia indicizzazione)
 
 ## Limitazioni note (v1.1.0)
 

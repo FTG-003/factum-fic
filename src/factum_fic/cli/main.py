@@ -122,6 +122,36 @@ def riprova_autofatture(
                     fallite += 1
                     continue
 
+                # ── Guardia di sicurezza: verifica esito remoto ──────────
+                # Se la spesa non è di tipo "self_invoice" (modificata
+                # manualmente o già gestita), non possiamo ricostruire
+                # l'autofattura in sicurezza.
+                expense_type = (
+                    expense_data.get("data", {}).get("type") or ""
+                )
+                ei_sent = (
+                    expense_data.get("data", {}).get("ei_data_sent_date")
+                    or None
+                )
+                if expense_type != "self_invoice":
+                    print_warning(
+                        "    Spesa %s tipo='%s' — "
+                        "non è una self_invoice. "
+                        "Riprova automatica sospesa: verifica manuale richiesta.",
+                        expense_id, expense_type,
+                    )
+                    fallite += 1
+                    continue
+                if ei_sent is not None:
+                    print_warning(
+                        f"    Spesa {expense_id} già trasmessa via SDI "
+                        f"(ei_data_sent_date={ei_sent}) — "
+                        "autofattura già emessa. "
+                        "Riprova automatica sospesa: verifica manuale richiesta."
+                    )
+                    fallite += 1
+                    continue
+
                 # Costruisce la request per l'autofattura usando i dati
                 # della spesa già registrata
                 try:

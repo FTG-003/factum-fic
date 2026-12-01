@@ -24,6 +24,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 # ── Timeout globale per fornitori ──────────────────────────────────────────────
 # Un singolo supplier lookup/creation non deve mai bloccarsi oltre 60s.
 # Questo protegge da: name resolution endpoint lento, DNS failure bloccante,
@@ -1120,6 +1122,53 @@ async def _pipeline_body(
             "Spesa creata su FIC (id=%d): %s",
             expense_id, expense.description,
         )
+    except httpx.HTTPStatusError as exc:
+        status_code = exc.response.status_code
+        if 400 <= status_code < 500:
+            # 4xx client error (validation, auth, not found) → terminale
+            fic_status = "create_error"
+            logger.exception(
+                "FIC create_expense rifiutato (HTTP %d) per %s",
+                status_code, path.name,
+            )
+        else:
+            # 5xx / 429 dopo retry esauriti → non terminale
+            fic_status = "network_delay"
+            logger.warning(
+                "FIC create_expense errore transitorio (HTTP %d) per %s — riprova",
+                status_code, path.name,
+            )
+        pipeline_result = PipelineResult(
+            file=file_event,
+            status=DocumentStatus.FAILED if fic_status == "create_error" else DocumentStatus.PENDING,
+            factum_status="parsed",
+            fic_status=fic_status,
+            fic_error=str(exc),
+            document_type=doc_type_detected,
+        )
+        try:
+            archive_failed_file(path, base_dir)
+        except Exception as exc2:
+            logger.warning("Fallito spostamento errore: %s", exc2)
+        return pipeline_result
+    except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError) as exc:
+        # Errore di rete/timeout dopo retry esauriti → non terminale
+        logger.warning(
+            "FIC create_expense timeout/rete per %s — riprova", path.name,
+        )
+        pipeline_result = PipelineResult(
+            file=file_event,
+            status=DocumentStatus.PENDING,
+            factum_status="parsed",
+            fic_status="network_delay",
+            fic_error=str(exc),
+            document_type=doc_type_detected,
+        )
+        try:
+            archive_failed_file(path, base_dir)
+        except Exception as exc2:
+            logger.warning("Fallito spostamento errore: %s", exc2)
+        return pipeline_result
     except Exception as exc:
         logger.exception("FIC create_expense fallito per %s", path.name)
         pipeline_result = PipelineResult(
