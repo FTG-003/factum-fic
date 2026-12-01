@@ -5,6 +5,58 @@ All notable changes to **factum-fic** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] — 2026-12-03
+
+### Added
+
+- **SDI XML autofattura riconosciuta:** se l'XML importato contiene già un
+  TipoDocumento TD16/TD17/TD18/TD19 (autofattura già emessa via SDI),
+  il sistema salta la generazione e registra solo la spesa. (CR-005 P0)
+- **Credits:** contributo @devcaiada alla review CR-004/CR-005.
+
+### Changed
+
+- **CORRETTO (normativo N6.x):** Il mapping N6.x → operation_nature è stato
+  rimosso. I codici Natura N6.1/6.2/6.3 hanno significati ufficiali
+  (rottami, oro, subappalto edile) — nessuna correlazione con TD17/TD18/TD19.
+  (CR-005 P0)
+- **CORRETTO (sicurezza fiscale):** Un VAT mancante nell'anagrafica candidata
+  NON è più considerato compatibile. Se il documento contiene un VAT ma il
+  candidato in cache ne è privo, il sistema esegue lookup remoto prima di
+  qualsiasi associazione. Stessa regola per cache esplorativa e risultati
+  remoti. (CR-006)
+- **CORRETTO (cache VAT):** Il cache hit per VAT verifica ora la compatibilità
+  del nome conservativo e del paese. (CR-006)
+- **Rimosso:** mapping euristico N6.x da `extractors.py`.
+
+### Fixed
+
+- **SDI XML autofattura duplicata:** file XML con TD16-TD19 non generano
+  una seconda autofattura. (CR-005)
+- **Regression test:** 24 test riscritti con verifica del flusso API reale;
+  3 nuovi test XML SDI (già autofattura).
+- **Test VAT protection:** copertura per supplier senza VAT in cache.
+- **Test watcher:** 3 test sincroni passano in <1s.
+
+### Security
+
+- **VAT mancante = identità sconosciuta:** la cache non auto-associa più
+  un fornitore senza VAT se la richiesta ne fornisce uno. Serve verifica
+  remota API.
+- **Cache VAT compatibilità:** il match su VAT in cache verifica ora anche
+  nome conservativo e paese — conflitto → revisione manuale.
+
+### Known limitations
+
+- La cache fornitori è in memoria (RAM, singola run). Non ha TTL né
+  limiti di dimensione. In esecuzione prolungata (watcher daemon), può
+  crescere indefinitamente.
+- `operation_nature` deve essere fornito dal Parse Engine o estratto
+  dall'XML SDI. Se il Parse Engine non lo restituisce (default "unknown"),
+  la generazione dell'autofattura richiede revisione manuale (ValueError).
+- Solo codici N6.x presenti nell'XML SDI sono gestiti; altri codici Natura
+  IVA passano inalterati e non influenzano la classificazione.
+
 ## [0.2.0] — 2026-08-17
 
 ### Added

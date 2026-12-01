@@ -277,8 +277,8 @@ class TestCacheRegression:
     async def test_supplier_in_cache_senza_vat_richiesta_con_vat(self) -> None:
         """Cache ha fornitore senza VAT. Richiesta con VAT:
         cerca per VAT (miss in cache). Cache per nome conservativo matcha.
-        Il cached_vat è None (non diverge) → associazione sicura senza
-        chiamate API esterne.
+        Il cached_vat è None — identità fiscale sconosciuta → non associare
+        senza verifica remota.
         """
         _SUPPLIER_CACHE.put("1", _supplier(10, "Acme Inc.", None))
 
@@ -288,36 +288,31 @@ class TestCacheRegression:
         result = await resolve_supplier(
             fic, "1", "Acme Inc.", vat_number="US999"
         )
-        # Cache conservative matcha (acme inc). VAT richiesto US999 non
-        # in cache (miss a step 1a). Il VAT in cache è None, quindi
-        # la protezione non scatta (nessuna divergenza). Fornitore
-        # associato dalla cache, nessuna chiamata API.
-        assert result.status == "resolved"
-        assert result.entity_id == 10
-        # Nessuna chiamata API: il resolve è tutto in cache
-        fic.search_supplier_by_vat.assert_not_called()
+        # VAT richiesto US999 non in cache. Candidato cache (Acme Inc.)
+        # non ha VAT → identità fiscale non verificabile → serve API
+        # lookup. API non trova US999 → not_found.
+        assert result.status == "not_found"
+        # API chiamata per verificare VAT
+        fic.search_supplier_by_vat.assert_called_once_with("US999")
 
     @pytest.mark.asyncio
     async def test_supplier_senza_vat_nel_lookup_remoto(self) -> None:
         """Cache ha fornitore senza VAT. Richiesta con VAT non in cache.
-        API FIC non trova nulla → not_found, non create.
+        API VAT non trova nulla. API nome trova candidato senza VAT.
+        Nome non matcha conservative → not_found.
         """
         _SUPPLIER_CACHE.put("1", _supplier(10, "Vendor Ltd", None))
 
         fic = _make_fic_client({
             "search_supplier_by_vat": AsyncMock(return_value=None),
-            "search_suppliers_by_name": AsyncMock(
-                return_value=[_supplier(42, "Acme Inc. (New)", None)]
-            ),
-            "create_supplier": AsyncMock(side_effect=Exception("NON DOVREBBE")),
+            "search_suppliers_by_name": AsyncMock(return_value=[]),
         })
         result = await resolve_supplier(
             fic, "1", "Vendor Ltd", vat_number="ZZ999"
         )
-        # Cache conservative matcha con id=10. API nome non matcha
-        # Vendor Ltd. Nessuna API chiamata oltre VAT.
-        assert result.status == "resolved"
-        assert result.entity_id == 10
+        # Candidato cache (Vendor Ltd) senza VAT + VAT richiesto diverso
+        # → serve API lookup. API non trova ZZ999 né Vendor Ltd.
+        assert result.status == "not_found"
 
     @pytest.mark.asyncio
     async def test_company_id_isola_fornitori(self) -> None:
@@ -642,7 +637,8 @@ class TestSupplierIdentityRegression:
     @pytest.mark.asyncio
     async def test_supplier_senza_vat_nel_lookup_remoto(self) -> None:
         """Richiesta con VAT non in cache. Cache ha fornitore con stesso
-        nome ma senza VAT → associato dalla cache (VAT non diverge).
+        nome ma senza VAT — identità fiscale sconosciuta → serve verifica
+        remota. API non trova nulla → not_found.
         """
         _SUPPLIER_CACHE.put("1", _supplier(10, "Vendor Ltd", None))
 
@@ -652,9 +648,7 @@ class TestSupplierIdentityRegression:
         result = await resolve_supplier(
             fic, "1", "Vendor Ltd", vat_number="ZZ999"
         )
-        # Cache conservative matcha (Vendor Ltd → vendor ltd).
-        # VAT ZZ999 non in cache. VAT in cache è None → non diverge.
-        # Associazione sicura: id=10 dalla cache.
-        assert result.status == "resolved"
-        assert result.entity_id == 10
-        fic.create_supplier.assert_not_called()
+        # Candidato cache senza VAT → non associabile senza verifica.
+        # API non trova ZZ999 → not_found.
+        assert result.status == "not_found"
+        fic.search_supplier_by_vat.assert_called_once_with("ZZ999")
