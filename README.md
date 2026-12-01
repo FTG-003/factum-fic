@@ -137,7 +137,7 @@ uv run python scripts/make_test_pdf.py da_elaborare/Hetzner-luglio.pdf
 factum-fic elabora
 ```
 
-Factum-FIC la analizza, riconosce il fornitore tedesco, crea la spesa su FIC e prepara l'autofattura **TD18** (fornitore UE con Partita IVA).
+Factum-FIC la analizza, riconosce il fornitore tedesco, crea la spesa su FIC e prepara l'autofattura **TD17** (servizi hosting intra-UE, art. 17 c. 2 DPR 633/72).
 
 ### Scenario 2: XML fornitore estero
 
@@ -171,14 +171,22 @@ Questa è una fattura DigitalOcean (USA) → Factum-FIC la parsaa in locale, reg
 
 Quando compri da un fornitore estero, serve un'autofattura. Factum-FIC sceglie quella giusta in automatico:
 
-| Fornitore | Tipo autofattura |
-|---|---|
-| **Extra-UE** (USA, UK, Svizzera…) | **TD17** |
-| **Unione Europea** con Partita IVA (Germania, Francia…) | **TD18** |
-| **Unione Europea** senza Partita IVA | **TD19** |
-| Fornitore italiano | Spesa diretta (nessuna autofattura) |
+| Fornitore | Natura operazione | Tipo autofattura |
+|---|---|---|
+| **Extra-UE** (USA, UK, Svizzera…) | Servizi SaaS/hosting | **TD17** |
+| **Extra-UE** (Svizzera, Regno Unito…) | Beni art. 17 c. 2 | **TD19** (con operation_nature esplicito) |
+| **Unione Europea** con o senza P.IVA | Servizi SaaS/hosting | **TD17** |
+| **Unione Europea** con P.IVA | Beni intracomunitari | **TD18** (con operation_nature esplicito) |
+| **Unione Europea** senza P.IVA | Beni art. 17 c. 2 | **TD19** (con operation_nature esplicito) |
+| Fornitore italiano | Spesa diretta | Nessuna autofattura |
 
-> ⚠️ **Importante**: IVA = 0 non significa sempre reverse charge. Un fornitore italiano forfettario ha IVA = 0 ma non serve autofattura. Factum-FIC lo riconosce da solo.
+> ⚠️ **Importante**: La natura dell'operazione (beni vs servizi) determina
+> il codice SDI, non la presenza/assenza di P.IVA. TD18 è solo per beni
+> intracomunitari (art. 46 DL 331/1993). TD19 è solo per beni già presenti
+> in Italia (art. 17 c. 2 DPR 633/72). Tutti i servizi → TD17.
+>
+> Se Factum-FIC non può determinare la natura dell'operazione, il file
+> viene sospeso in `da_verificare/` per revisione manuale.
 
 ---
 
