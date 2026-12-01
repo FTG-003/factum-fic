@@ -136,7 +136,6 @@ class FICClient:
             "name": self._payment_account_name_resolved or "—",
         }
 
-    @selective_retry
     async def create_supplier(self, supplier: FICCreateSupplierRequest) -> dict[str, Any]:
         """Crea un fornitore su Fatture in Cloud.
 
@@ -386,7 +385,6 @@ class FICClient:
 
     # ── Creazione documento ───────────────────────────────────────────────────
 
-    @selective_retry
     async def create_issued_document(
         self,
         doc: FICCreateIssuedDocumentRequest,
@@ -468,7 +466,6 @@ class FICClient:
         data = response.json()
         return FICIssuedDocumentResponse(**data.get("data", {}))
 
-    @selective_retry
     async def create_expense(
         self,
         expense: FICCreateExpenseRequest,
