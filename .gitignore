@@ -18,6 +18,9 @@ Thumbs.db
 .vscode/
 .idea/
 
+# Standalone landing page (separate repo: factum-landing)
+/landing/
+
 # Test & coverage
 .coverage
 htmlcov/
