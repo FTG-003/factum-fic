@@ -59,36 +59,74 @@ _RE_PUNCTUATION = re.compile(r'[,\\.;:!?()\[\]{}"\'`´‘’""„“«»]')
 _RE_MULTISPACE = re.compile(r"\s+")
 
 
-def normalize_name(raw: str) -> str:
-    """Normalizza un nome fornitore per matching fuzzy deterministico.
+def _normalize_base(raw: str) -> str:
+    """Base comune a tutte le normalizzazioni: NFKC + lowercase + spazio unico."""
+    if not raw or not raw.strip():
+        return ""
+    s = unicodedata.normalize("NFKC", raw.strip())
+    s = s.lower()
+    s = _RE_MULTISPACE.sub(" ", s)
+    return s
+
+
+def normalize_conservative(raw: str) -> str:
+    """Normalizzazione conservativa: solo adattamenti innocui.
 
     1. Unicode NFKC (compatibilità: ™ → tm, ² → 2, ﬁ → fi)
     2. Lowercase
-    3. Rimozione suffissi societari (con punti interni: S.p.A., GmbH, Inc., LLC)
-       PRIMA della punteggiatura generica, cosí ``S.p.A.`` viene rimosso
-       e non lascia residui ``s p a``.
-    4. Rimozione punteggiatura residua (virgole, trattini)
-    5. Strip + spazi singoli
+    3. Rimozione punteggiatura (virgole, punti interni — preserva apostrofi)
+    4. Rimozione spazi multipli + strip
+
+    NON rimuove suffissi societari. Questa normalizzazione è usata per
+    l'auto-associazione: due nomi che matchano in modo conservativo sono
+    considerati la stessa entità.
 
     Args:
         raw: Nome fornitore originale.
 
     Returns:
-        Stringa normalizzata per matching, vuota se l'input è vuoto.
+        Stringa normalizzata conservativamente, vuota se l'input è vuoto.
     """
     if not raw or not raw.strip():
         return ""
-    # 1. Unicode NFKC — ™ → tm, ² → 2, ﬁ → fi
     s = unicodedata.normalize("NFKC", raw.strip())
-    # 2. Lowercase
     s = s.lower()
-    # 3. Rimozione suffissi societari (matcha sia "inc." che "s.p.a." che "gmbh")
-    s = _RE_COMPANY_SUFFIX.sub(" ", s)
-    # 4. Rimozione punteggiatura residua
     s = _RE_PUNCTUATION.sub(" ", s)
-    # 5. Spazi multipli + strip
     s = _RE_MULTISPACE.sub(" ", s).strip()
     return s
+
+
+def normalize_explorative(raw: str) -> str:
+    """Normalizzazione esplorativa: come conservativa + rimozione suffissi societari.
+
+    1. Unicode NFKC
+    2. Lowercase
+    3. Rimozione suffissi societari (Inc., LLC, GmbH, S.p.A., ecc.)
+       PRIMA della punteggiatura generica, cosí ``S.p.A.`` viene rimosso
+       prima che i punti vengano rimossi.
+    4. Rimozione punteggiatura residua
+    5. Strip + spazi singoli
+
+    Questa normalizzazione è usata per ESPANDERE la ricerca (trovare
+    candidati), MA non è sufficiente per autorizzare un'associazione
+    automatica: due nomi diversi ("Acme LLC" vs "Acme Inc") potrebbero
+    normalizzarsi allo stesso valore ("acme") pur essendo entità diverse.
+
+    Per l'auto-associazione serve SEMPRE la conferma via VAT number
+    oppure la corrispondenza su ``normalize_conservative``.
+    """
+    if not raw or not raw.strip():
+        return ""
+    s = unicodedata.normalize("NFKC", raw.strip())
+    s = s.lower()
+    s = _RE_COMPANY_SUFFIX.sub(" ", s)
+    s = _RE_PUNCTUATION.sub(" ", s)
+    s = _RE_MULTISPACE.sub(" ", s).strip()
+    return s
+
+
+# Alias per retrocompatibilità
+normalize_name = normalize_explorative
 
 
 def vat_normalized(vat: str | None) -> str:
@@ -170,17 +208,7 @@ class SupplierCache:
     """
 
     def __init__(self) -> None:
-        # company_id → { supplier_id: { ... }, _by_vat: { vat_norm: id }, _by_name: { name_norm: [id] } }
         self._stores: dict[int | str, dict[str, Any]] = {}
-
-    def _store(self, company_id: int | str) -> dict[str, Any]:
-        if company_id not in self._stores:
-            self._stores[company_id] = {
-                "_by_id": {},
-                "_by_vat": {},
-                "_by_name": {},
-            }
-        return self._stores[company_id]
 
     def get(self, company_id: int | str, supplier_id: int | str) -> dict[str, Any] | None:
         """Recupera un fornitore per ID dalla cache."""
@@ -205,6 +233,22 @@ class SupplierCache:
         store = self._store(company_id)["_by_id"]
         return [store[str(sid)] for sid in sids if str(sid) in store]
 
+    def search_by_explorative_name(
+        self, company_id: int | str, name_explorative: str
+    ) -> list[dict[str, Any]]:
+        """Cerca per nome esplorativo (con suffissi rimossi).
+
+        Restituisce tutti i fornitori il cui nome esplorativo corrisponde.
+        Questi sono candidati, ma l'associazione deve essere confermata
+        tramite VAT o conservative match.
+        """
+        if not name_explorative:
+            return []
+        store = self._store(company_id)
+        sids = store.get("_by_explorative", {}).get(name_explorative, [])
+        by_id = store.get("_by_id", {})
+        return [by_id[str(sid)] for sid in sids if str(sid) in by_id]
+
     def put(self, company_id: int | str, supplier_data: dict[str, Any]) -> None:
         """Inserisce/aggiorna un fornitore nella cache."""
         sid = str(supplier_data.get("id"))
@@ -219,16 +263,42 @@ class SupplierCache:
         if vat:
             store["_by_vat"][vat] = sid
 
-        # Indicizza per nome normalizzato (accumula)
-        name_norm = normalize_name(supplier_data.get("name", ""))
-        if name_norm:
-            existing = store["_by_name"].setdefault(name_norm, [])
+        # Indicizza per nome CONSERVATIVO (per auto-associazione)
+        name_cons = normalize_conservative(supplier_data.get("name", ""))
+        if name_cons:
+            existing = store["_by_name"].setdefault(name_cons, [])
             if sid not in existing:
                 existing.append(sid)
+
+        # Indicizza per nome ESPLORATIVO (per espansione ricerca)
+        name_expl = normalize_explorative(supplier_data.get("name", ""))
+        if name_expl and name_expl != name_cons:
+            existing_expl = store["_by_explorative"].setdefault(name_expl, [])
+            if sid not in existing_expl:
+                existing_expl.append(sid)
+
+    def _ensure_store(self, company_id: int | str) -> dict:
+        """Crea struttura store se non esiste, con tutti gli indici."""
+        if company_id not in self._stores:
+            self._stores[company_id] = {
+                "_by_id": {},
+                "_by_vat": {},
+                "_by_name": {},
+                "_by_explorative": {},
+            }
+        return self._stores[company_id]
+
+    def _store(self, company_id: int | str) -> dict:
+        return self._ensure_store(company_id)
 
     def clear(self, company_id: int | str) -> None:
         """Svuota la cache per un company_id."""
         self._stores.pop(company_id, None)
+
+    @property
+    def store_count(self) -> int:
+        """Numero di company_id in cache."""
+        return len(self._stores)
 
 
 # Cache singleton (globale al processo, singola run)
@@ -248,14 +318,19 @@ async def resolve_supplier(
 ) -> SupplierResolution:
     """Risolve un fornitore su FIC: lookup-or-create con normalizzazione e cache.
 
-    Strategia:
+    Strategia in ordine di priorità:
     1. **VAT number**: se fornito, match esatto (normalizzato) — priorità assoluta.
-       Se il VAT matcha un fornitore diverso dal nome, è un conflitto → ambiguità.
-    2. **Nome normalizzato**: se non c'è VAT, cerca per nome normalizzato.
-       - 0 candidati → fornitore non trovato (procedi a creazione)
-       - 1 candidato → risolto
-       - 2+ candidati → ambiguità (richiede revisione manuale)
-    3. **Nessun identificativo** → dati insufficienti (blocca, richiede revisione)
+       Se il VAT matcha un fornitore con nome diverso, è un conflitto → ambiguità.
+    2. **Nome conservativo**: cache check (no suffissi rimossi). Se matcha
+       esattamente, auto-associazione sicura.
+    3. **Nome esplorativo**: cache check (suffissi rimossi). Se matcha,
+       richiede verifica aggiuntiva (VAT o country check).
+    4. **API lookup per VAT**: se non in cache, cerca su FIC per VAT.
+    5. **API lookup per nome (esplorativo)**: cerca candidati su FIC.
+       - 1 candidato con conservative match → risolto.
+       - 1 candidato solo esplorativo → ambiguità (richiede revisione).
+       - 2+ candidati → ambiguità.
+    6. **Nessun identificativo** → dati insufficienti.
 
     Errori API (timeout, 5xx) sollevano SupplierLookupError — mai interpretati
     come "fornitore assente".
@@ -263,7 +338,7 @@ async def resolve_supplier(
     Args:
         fic: Client FIC inizializzato.
         company_id: ID azienda FIC.
-        supplier_name: Nome fornitore (dall'estrazione).
+        supplier_name: Nome fornitore.
         vat_number: Partita IVA / VAT number (opzionale).
         country_iso: Codice ISO paese fornitore (opzionale).
         address: Indirizzo fornitore (opzionale).
@@ -284,10 +359,13 @@ async def resolve_supplier(
             "né nome né partita IVA disponibili."
         )
 
-    # ── Passo 1: cache check ──────────────────────────────────────────────
+    # ── Preparazione normalizzazioni ──────────────────────────────────────
     vat_norm = vat_normalized(raw_vat)
-    name_norm = normalize_name(raw_name)
+    name_cons = normalize_conservative(raw_name)
+    name_expl = normalize_explorative(raw_name)
 
+    # ── Passo 1: cache check ──────────────────────────────────────────────
+    # 1a. Cache per VAT (priorità assoluta)
     if vat_norm:
         cached = _SUPPLIER_CACHE.search_by_vat(company_id, vat_norm)
         if cached:
@@ -299,12 +377,13 @@ async def resolve_supplier(
                 status="resolved",
             )
 
-    if name_norm:
-        cached_list = _SUPPLIER_CACHE.search_by_normalized_name(company_id, name_norm)
+    # 1b. Cache per nome CONSERVATIVO (auto-associazione sicura)
+    if name_cons:
+        cached_list = _SUPPLIER_CACHE.search_by_normalized_name(company_id, name_cons)
         if len(cached_list) == 1:
             cached = cached_list[0]
             logger.debug(
-                "Cache HIT (name): %s → id=%s", name_norm, cached.get("id")
+                "Cache HIT (conservative): %s → id=%s", name_cons, cached.get("id")
             )
             fic_name = (cached.get("name") or "").strip()
             return SupplierResolution(
@@ -314,8 +393,8 @@ async def resolve_supplier(
             )
         if len(cached_list) > 1:
             logger.warning(
-                "Cache AMBIGUOUS: %s → %d candidati",
-                name_norm, len(cached_list),
+                "Cache AMBIGUOUS (conservative): %s → %d candidati",
+                name_cons, len(cached_list),
             )
             raise SupplierResolutionError(
                 f"Fornitore ambiguo: '{raw_name}' corrisponde a {len(cached_list)} "
@@ -323,7 +402,59 @@ async def resolve_supplier(
                 candidates=cached_list,
             )
 
-    # ── Passo 2: lookup per VAT number (sempre, anche se già fallito in cache) ──
+    # 1c. Cache per nome ESPLORATIVO (solo candidatura, non auto-associazione)
+    if name_expl and (not name_cons or name_expl != name_cons):
+        cached_expl_list = _SUPPLIER_CACHE.search_by_explorative_name(company_id, name_expl)
+        if len(cached_expl_list) >= 1:
+            # Trovati candidati via esplorativo: verifica se uno matcha conservativamente
+            matched = []
+            for c in cached_expl_list:
+                c_name = (c.get("name") or "").strip()
+                c_name_cons = normalize_conservative(c_name)
+                c_name_expl = normalize_explorative(c_name)
+                if name_cons and c_name_cons == name_cons:
+                    matched.append(c)
+            if len(matched) == 1:
+                # Il conservative matcha su uno dei candidati esplorativi → risolto
+                m = matched[0]
+                logger.debug(
+                    "Cache HIT (explorative→conservative): %s → id=%s",
+                    name_expl, m.get("id"),
+                )
+                fic_name = (m.get("name") or "").strip()
+                return SupplierResolution(
+                    entity_id=m["id"],
+                    supplier_name=fic_name or raw_name,
+                    status="resolved",
+                )
+            if len(cached_expl_list) == 1:
+                # Un solo candidato ma conservative non matcha → ambiguità
+                # (es. "Acme Inc" in cache, input "Acme LLC")
+                logger.warning(
+                    "Cache EXPLORATIVE ONLY: '%s' matcha solo esplorativamente "
+                    "'%s' (conservative non matcha). Richiesta revisione.",
+                    raw_name, cached_expl_list[0].get("name", "?"),
+                )
+                raise SupplierResolutionError(
+                    f"Fornitore ambiguo: '{raw_name}' corrisponde "
+                    f"a '{cached_expl_list[0].get('name')}' solo dopo "
+                    f"rimozione suffissi societari. Revisione manuale richiesta.",
+                    candidates=cached_expl_list,
+                )
+            # Multipli candidati esplorativi → ambiguità
+            logger.warning(
+                "Cache AMBIGUOUS (explorative): %s → %d candidati: %s",
+                name_expl, len(cached_expl_list),
+                [f"id={c.get('id')} name={c.get('name')}" for c in cached_expl_list],
+            )
+            raise SupplierResolutionError(
+                f"Fornitore ambiguo: '{raw_name}' corrisponde a "
+                f"{len(cached_expl_list)} fornitori in cache "
+                f"(dopo normalizzazione suffissi). Revisione manuale richiesta.",
+                candidates=cached_expl_list,
+            )
+
+    # ── Passo 2: lookup per VAT number su FIC ────────────────────────────
     if vat_norm:
         try:
             fic_result = await fic.search_supplier_by_vat(vat_norm)
@@ -333,16 +464,16 @@ async def resolve_supplier(
             ) from exc
 
         if fic_result:
-            # Verifica che il nome normalizzato sia compatibile
+            # Verifica compatibilità nome
             fic_name = (fic_result.get("name") or "").strip()
-            fic_name_norm = normalize_name(fic_name)
-            if name_norm and fic_name_norm and name_norm != fic_name_norm:
-                # Conflitto: il VAT matcha ma il nome è completamente diverso
+            fic_name_cons = normalize_conservative(fic_name)
+            if name_cons and fic_name_cons and name_cons != fic_name_cons:
+                # Conflitto: il VAT matcha ma il nome conservativo è diverso
                 logger.warning(
-                    "VAT CONFLICT: '%s' (VAT=%s) ha nome FIC '%s' (norm='%s') "
-                    "diverso dal nome richiesto '%s' (norm='%s')",
-                    raw_name, vat_norm, fic_name, fic_name_norm,
-                    raw_name, name_norm,
+                    "VAT CONFLICT: '%s' (VAT=%s) ha nome FIC '%s' (cons='%s') "
+                    "diverso dal nome richiesto '%s' (cons='%s')",
+                    raw_name, vat_norm, fic_name, fic_name_cons,
+                    raw_name, name_cons,
                 )
                 raise SupplierResolutionError(
                     f"Conflitto identificativo: il VAT '{vat_norm}' è associato "
@@ -356,41 +487,74 @@ async def resolve_supplier(
                 status="resolved",
             )
 
-    # ── Passo 3: lookup per nome normalizzato ─────────────────────────────
-    if name_norm:
+    # ── Passo 3: lookup per nome esplorativo su FIC ───────────────────────
+    if name_expl:
         try:
-            fic_results = await fic.search_suppliers_by_name(name_norm)
+            fic_results = await fic.search_suppliers_by_name(name_expl)
         except Exception as exc:
             raise SupplierLookupError(
                 f"API FIC non raggiungibile durante lookup nome '{raw_name}': {exc}"
             ) from exc
 
-        if len(fic_results) == 1:
-            supplier = fic_results[0]
+        # Filtra candidati: tieni solo quelli che matchano conservativamente
+        # (se abbiamo un nome conservativo) oppure tutti (se non c'è)
+        cons_candidates = []
+        expl_candidates = []
+        for s in fic_results:
+            s_name = (s.get("name") or "").strip()
+            s_cons = normalize_conservative(s_name)
+            s_expl = normalize_explorative(s_name)
+            if name_cons and s_cons == name_cons:
+                cons_candidates.append(s)
+            elif s_expl == name_expl:
+                expl_candidates.append(s)
+
+        # 3a: match conservativo esatto → auto-associazione
+        if len(cons_candidates) == 1:
+            supplier = cons_candidates[0]
             _SUPPLIER_CACHE.put(company_id, supplier)
             fic_name = (supplier.get("name") or "").strip()
-            logger.info("Supplier '%s' risolto per nome: id=%s", raw_name, supplier["id"])
+            logger.info(
+                "Supplier '%s' risolto per nome (conservative): id=%s",
+                raw_name, supplier["id"],
+            )
             return SupplierResolution(
                 entity_id=supplier["id"],
                 supplier_name=fic_name or raw_name,
                 status="resolved",
             )
 
-        if len(fic_results) > 1:
-            # Più candidati con nomi normalizzati identici → ambiguità
+        if len(cons_candidates) > 1:
             logger.warning(
-                "Supplier AMBIGUOUS: '%s' (norm='%s') → %d candidati: %s",
-                raw_name, name_norm, len(fic_results),
-                [f"id={s.get('id')} name={s.get('name')}" for s in fic_results],
+                "Supplier AMBIGUOUS (conservative): '%s' → %d candidati: %s",
+                raw_name, len(cons_candidates),
+                [f"id={s.get('id')} name={s.get('name')}" for s in cons_candidates],
             )
             raise SupplierResolutionError(
-                f"Fornitore ambiguo: '{raw_name}' corrisponde a {len(fic_results)} "
-                f"fornitori su FIC. Revisione manuale richiesta.",
-                candidates=fic_results,
+                f"Fornitore ambiguo: '{raw_name}' corrisponde a "
+                f"{len(cons_candidates)} fornitori su FIC. "
+                f"Revisione manuale richiesta.",
+                candidates=cons_candidates,
+            )
+
+        # 3b: solo match esplorativo → ambiguità (non auto-associa)
+        if len(expl_candidates) >= 1:
+            logger.warning(
+                "Supplier EXPLORATIVE ONLY: '%s' matcha %d candidati "
+                "solo dopo rimozione suffissi. Revisione manuale richiesta.",
+                raw_name, len(expl_candidates),
+            )
+            # Se un singolo candidato ha anche VAT match, potrebbe essere risolvibile
+            # ma per sicurezza richiediamo revisione
+            raise SupplierResolutionError(
+                f"Fornitore ambiguo: '{raw_name}' corrisponde a "
+                f"{len(expl_candidates)} fornitori su FIC solo dopo "
+                f"normalizzazione suffissi. Revisione manuale richiesta.",
+                candidates=expl_candidates,
             )
 
     # ── Passo 4: dati insufficienti ───────────────────────────────────────
-    if not vat_norm and not name_norm:
+    if not vat_norm and not name_cons and not name_expl:
         raise SupplierResolutionError(
             f"Dati insufficienti per identificare '{raw_name}': "
             f"nessun identificativo fiscale e nome non normalizzabile."
