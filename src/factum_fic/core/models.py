@@ -50,16 +50,39 @@ class DocumentStatus(StrEnum):
 
 
 class SelfInvoiceType(StrEnum):
-    """Tipologia autofattura SDI per acquisti esteri (art. 17 c. 2 DPR 633/72).
+    """Tipologia autofattura SDI per reverse charge (art. 17 c. 2 DPR 633/72).
 
-    - TD17: acquisto da fornitore Extra-UE
-    - TD18: acquisto da fornitore Intra-UE soggetto passivo (con P.IVA)
-    - TD19: acquisto da fornitore Intra-UE non soggetto / non identificato (senza P.IVA)
+    Fonte: Agenzia delle Entrate — Guida compilazione FE ed esterometro v1.9,
+          5 marzo 2024, pagg. 11, 13, 15.
+
+    La distinzione NON dipende dalla presenza/assenza di P.IVA, ma dalla
+    NATURA dell'operazione (beni vs servizi):
+
+    - TD17: servizi da fornitore non residente (intra-UE ed extra-UE).
+      Il committente integra (intra-UE) o emette autofattura (extra-UE).
+
+    - TD18: acquisto intracomunitario di BENI (art. 46 DL 331/1993).
+      Solo per beni materiali da cedente UE.
+
+    - TD19: acquisto di BENI ex art. 17 c. 2 DPR 633/72, già presenti in
+      Italia, da fornitore non residente (intra-UE ed extra-UE).
     """
 
     TD17 = "TD17"
     TD18 = "TD18"
     TD19 = "TD19"
+
+
+class NatureOperation(StrEnum):
+    """Natura dell'operazione: beni vs servizi.
+
+    Determina la corretta classificazione SDI in reverse charge.
+    """
+
+    SERVICE = "service"
+    GOODS_INTRA_EU = "goods_intra_eu"
+    GOODS_ART_17_C2 = "goods_art_17_c2"
+    UNKNOWN = "unknown"
 
 
 # ── Eccezioni personalizzate ─────────────────────────────────────────────────
@@ -133,6 +156,13 @@ class FactumParseResult(BaseModel):
 
     I campi legacy V1 (total, supplier_name) possono essere vuoti;
     i dati reali sono in payload.content (envelope v2).
+
+    ``operation_nature`` determina la classificazione SDI:
+    - "service" → TD17 (servizi da fornitore estero)
+    - "goods_intra_eu" → TD18 (beni intracomunitari)
+    - "goods_art_17_c2" → TD19 (beni art. 17 c. 2)
+    - "unknown" (default) → il sistema richiede revisione manuale
+      se il fornitore è estero, perché non può distinguere TD17/18/19.
     """
 
     model_config = ConfigDict(extra="allow")  # cattura payload.* e altri extra
@@ -148,6 +178,7 @@ class FactumParseResult(BaseModel):
     invoice_number: str = ""
     items: list[dict[str, Any]] = Field(default_factory=list)
     raw: dict[str, Any] = Field(default_factory=dict)
+    operation_nature: str = "unknown"
 
 
 class FactumResponse(BaseModel):

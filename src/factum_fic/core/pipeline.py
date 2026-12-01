@@ -955,6 +955,36 @@ async def process_file(
                 "✅ Autofattura SDI %s generata per spesa %d: id=%d",
                 si_type.value, expense_id, fic_self_invoice_id,
             )
+        except ValueError as exc:
+            # ── NATURA OPERAZIONE SCONOSCIUTA ───────────────────────────
+            # Il sistema non può classificare TD17/18/19 senza conoscere
+            # se l'operazione è beni o servizi. Il file va in da_verificare
+            # per revisione manuale.
+            logger.error(
+                "⚠️ Classificazione SDI impossibile (spesa %d): %s",
+                expense_id, exc,
+            )
+            queue.mark_self_invoice_pending(
+                sha,
+                expense_id,
+                error_message=f"Classificazione SDI impossibile: {exc}",
+                path=str(path),
+            )
+            # Sposta in da_verificare (non archiviate) perché richiede
+            # intervento umano prima di generare l'autofattura.
+            try:
+                archive_failed_file(path, base_dir)
+            except Exception as exc2:
+                logger.warning("Fallito spostamento in da_verificare: %s", exc2)
+            return PipelineResult(
+                file=file_event,
+                status=DocumentStatus.PARTIAL,
+                factum_status="done",
+                fic_status="self_invoice_pending",
+                fic_id=expense_id,
+                fic_self_invoice_id=None,
+                document_type=doc_type_detected,
+            )
         except Exception as exc:
             # ── RECUPERO PARZIALE: spesa OK, autofattura KO ──────────────
             logger.error(
