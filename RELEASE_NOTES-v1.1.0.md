@@ -73,7 +73,7 @@ defaultare silenziosamente.
 
 ## Test
 
-- **285 test**, 0 failed, 0 warnings
+- **302 test**, 0 failed, 0 warnings
 - Copertura: supplier resolution (51 test), mapper (12), regression
   CR-003 (25), remediation (25), watcher, integration, extractors
 - Nuovi test: XML SDI TD17/TD19/TD01 con bytes inline
