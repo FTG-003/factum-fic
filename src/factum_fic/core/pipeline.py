@@ -44,6 +44,13 @@ from factum_fic.core.models import (
     FileEvent,
     PipelineResult,
 )
+from factum_fic.core.supplier import (
+    SupplierLookupError,
+    SupplierResolutionError,
+    clear_supplier_cache,
+    create_supplier,
+    resolve_supplier,
+)
 from factum_fic.storage.queue import QueueStore
 
 logger = logging.getLogger(__name__)
@@ -399,29 +406,60 @@ def _enrich_from_payload(factum_resp: FactumResponse) -> None:
 
 async def _ensure_fic_supplier(
     fic: FICClient,
+    settings: Settings,
     supplier: Any,
     expense: Any,
 ) -> int | None:
-    """Cerca o crea un fornitore su FIC. Restituisce l'entity_id.
+    """Cerca o crea un fornitore su FIC usando il modulo supplier.
+
+    Usa ``resolve_supplier()`` + ``create_supplier()`` con normalizzazione,
+    cache e rilevamento ambiguità.
 
     Aggiorna ``supplier.name`` con il nome reale su FIC (utile per
     autofattura SDI che richiede entity.name nel payload).
+
+    Returns:
+        entity_id del fornitore su FIC.
+
+    Raises:
+        SupplierResolutionError: Fornitore ambiguo o dati insufficienti.
+        SupplierLookupError: API FIC non raggiungibile.
     """
-    existing = await fic.search_supplier(supplier.name, supplier.vat_number)
-    if existing:
-        entity_id = existing.get("id")
-        expense.entity_id = entity_id
+    resolution = await resolve_supplier(
+        fic=fic,
+        company_id=settings.fic_company_id,
+        supplier_name=supplier.name,
+        vat_number=supplier.vat_number,
+        country_iso=supplier.country_iso,
+        address=supplier.address,
+    )
+    if resolution.status in ("resolved",):
+        expense.entity_id = resolution.entity_id
         expense.entity = None
-        # Aggiorna supplier.name con il nome reale su FIC
-        fic_name = existing.get("name") or ""
+        fic_name = resolution.supplier_name
         if fic_name:
             supplier.name = fic_name
-        return entity_id
-    created = await fic.create_supplier(supplier)
-    entity_id = created.get("data", {}).get("id")
-    expense.entity_id = entity_id
-    expense.entity = None
-    return entity_id
+        return resolution.entity_id
+
+    # Non trovato: creazione
+    if resolution.status == "not_found":
+        creation = await create_supplier(
+            fic=fic,
+            company_id=settings.fic_company_id,
+            name=supplier.name,
+            vat_number=supplier.vat_number,
+            country_iso=supplier.country_iso,
+            address=supplier.address,
+        )
+        expense.entity_id = creation.entity_id
+        expense.entity = None
+        fic_name = creation.supplier_name
+        if fic_name:
+            supplier.name = fic_name
+        return creation.entity_id
+
+    # Ambiguo o dati insufficienti — solleva (sarà catturato dalla pipeline)
+    raise SupplierResolutionError(resolution.message or "Fornitore non risolvibile")
 
 
 async def _check_fic_exists(
@@ -860,7 +898,41 @@ async def process_file(
 
     # Cerca o crea fornitore su FIC
     try:
-        await _ensure_fic_supplier(fic, supplier, expense)
+        await _ensure_fic_supplier(fic, settings, supplier, expense)
+    except SupplierResolutionError as exc:
+        # Ambiguità, conflitto o dati insufficienti → richiede revisione manuale
+        logger.warning(
+            "Supplier risoluzione fallita per '%s': %s",
+            supplier.name, exc,
+        )
+        queue.mark_failed(sha, str(exc))
+        try:
+            archive_failed_file(path, base_dir)
+        except Exception as exc2:
+            logger.warning("Fallito spostamento errore: %s", exc2)
+        return PipelineResult(
+            file=file_event,
+            status=DocumentStatus.FAILED,
+            factum_status="parsed",
+            fic_status="supplier_ambiguous",
+            fic_error=str(exc),
+            document_type=doc_type_detected,
+        )
+    except SupplierLookupError as exc:
+        # Errore di connessione/API → stato non-terminale, riprova
+        logger.warning(
+            "Supplier lookup API error per '%s': %s. Riprovo al prossimo ciclo.",
+            supplier.name, exc,
+        )
+        queue.mark_network_delay(sha, str(exc), path=str(path))
+        return PipelineResult(
+            file=file_event,
+            status=DocumentStatus.PENDING,
+            factum_status="parsed",
+            fic_status="supplier_lookup_error",
+            fic_error=str(exc),
+            document_type=doc_type_detected,
+        )
     except Exception as exc:
         logger.exception("FIC supplier fallito per %s", path.name)
         pipeline_result = PipelineResult(

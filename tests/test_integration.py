@@ -20,6 +20,7 @@ from factum_fic.core.fic_client import FICClient
 from factum_fic.core.mapper import Mapper
 from factum_fic.core.models import DocumentStatus, DocumentType
 from factum_fic.core.pipeline import process_file
+from factum_fic.core.supplier import clear_supplier_cache
 from factum_fic.storage.queue import QueueStore
 
 _FIXTURES = Path(__file__).parent / "fixtures"
@@ -173,7 +174,17 @@ def _mock_factum_transport() -> httpx.MockTransport:
 
 
 def _mock_fic_transport() -> httpx.MockTransport:
-    """Mock Fatture in Cloud v2 API."""
+    """Mock Fatture in Cloud v2 API.
+
+    Risponde dinamicamente in base alla query:
+    - Se la query è "IT01573850516" (Aruba) → Aruba S.p.A.
+    - Se la query contiene "aruba" → Aruba S.p.A.
+    - Altrimenti → DigitalOcean Inc.
+    """
+    _mock_suppliers = {
+        "digitalocean": {"id": 42, "name": "DigitalOcean Inc.", "vat_number": None, "country_iso": "US"},
+        "aruba": {"id": 43, "name": "Aruba S.p.A.", "vat_number": "IT01573850516", "country_iso": "IT"},
+    }
 
     def handler(request: httpx.Request) -> httpx.Response:
         # Health check → user/info
@@ -185,31 +196,37 @@ def _mock_fic_transport() -> httpx.MockTransport:
 
         # Search supplier
         if request.url.path.endswith("/entities/suppliers") and request.method == "GET":
+            query = (request.url.params.get("query") or "").lower()
+            field = request.url.params.get("field", "")
+            candidates = list(_mock_suppliers.values())
+
+            if field == "vat_number":
+                candidates = [s for s in candidates if (s.get("vat_number") or "").lower() == query]
+            elif field == "name":
+                candidates = [s for s in candidates if query in (s.get("name") or "").lower()]
+
             return httpx.Response(
                 200,
-                json={
-                    "data": [
-                        {
-                            "id": 42,
-                            "name": "DigitalOcean Inc.",
-                            "vat_number": None,
-                            "country_iso": "US",
-                        },
-                    ],
-                },
+                json={"data": candidates},
             )
 
         # Create supplier
         if request.url.path.endswith("/entities/suppliers") and request.method == "POST":
+            body = json.loads(request.content)
+            data = body.get("data", {})
+            new_id = 99
+            new_supplier = {
+                "id": new_id,
+                "name": data.get("name", "Nuovo Fornitore"),
+                "vat_number": data.get("vat_number"),
+                "country_iso": data.get("country_iso", "XX"),
+            }
+            # Aggiorna anche il dict statico cosí le ricerche successive lo trovano
+            name_lower = (new_supplier["name"] or "").lower()
+            _mock_suppliers[name_lower] = new_supplier
             return httpx.Response(
                 201,
-                json={
-                    "data": {
-                        "id": 99,
-                        "name": "Nuovo Fornitore",
-                        "vat_number": None,
-                    },
-                },
+                json={"data": new_supplier},
             )
 
         # Create expense / received document
@@ -258,6 +275,10 @@ def _mock_fic_transport() -> httpx.MockTransport:
                 },
             )
 
+        # Search received documents (for deduplication)
+        if request.url.path.endswith("/received_documents") and request.method == "GET":
+            return httpx.Response(200, json={"data": []})
+
         return httpx.Response(404)
 
     return httpx.MockTransport(handler)
@@ -302,6 +323,17 @@ def mock_fic(mock_settings: Settings) -> FICClient:
         transport=_mock_fic_transport(),
     )
     return client
+
+
+@pytest.fixture(autouse=True)
+def _clear_supplier_cache() -> None:
+    """Pulisce la cache fornitori tra un test e l'altro.
+
+    La cache (``_SUPPLIER_CACHE``) è globale e condivisa tra i test;
+    senza pulizia, un test che risolve DigitalOcean via cache lascia
+    il risultato disponibile al test successivo, mascherando i mock.
+    """
+    clear_supplier_cache()
 
 
 @pytest.fixture
@@ -470,7 +502,12 @@ async def test_fic_error(
     mock_settings: Settings,
     tmp_path: Path,
 ) -> None:
-    """FIC non raggiungibile → FAILED con fic_status=supplier_error."""
+    """FIC non raggiungibile → PENDING con fic_status=supplier_lookup_error.
+
+    Il nuovo supplier module distingue errori API transitori (lookup timeout,
+    5xx) da errori terminali. Un errore di connessione non deve mai essere
+    interpretato come "fornitore assente" — il file resta in attesa.
+    """
     # FIC client SENZA transport (connessione rifiutata)
     broken_fic = FICClient(mock_settings)
     # Non assegniamo transport → connessione reale fallirà
@@ -486,9 +523,12 @@ async def test_fic_error(
         queue=queue,
         settings=mock_settings,
     )
-    assert result.status == DocumentStatus.FAILED
-    assert result.fic_status == "supplier_error"
-    assert result.fic_error is not None
+    # Errore di rete durante supplier lookup → PENDING (riprova)
+    assert result.status == DocumentStatus.PENDING, (
+        f"Expected PENDING (errore transitorio), got {result.status}: "
+        f"fic_status={result.fic_status}"
+    )
+    assert result.fic_status == "supplier_lookup_error"
 
 
 async def test_pipeline_with_attachment(
