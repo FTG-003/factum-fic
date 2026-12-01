@@ -1124,43 +1124,71 @@ async def _pipeline_body(
         )
     except httpx.HTTPStatusError as exc:
         status_code = exc.response.status_code
-        if 400 <= status_code < 500:
-            # 4xx client error (validation, auth, not found) → terminale
+        if status_code == 429:
+            # 429 rate limit dopo retry esauriti → PENDING, sicuramente non creata
+            fic_status = "network_delay"
+            logger.warning(
+                "FIC create_expense rate limit (HTTP 429) per %s — riprova",
+                path.name,
+            )
+        elif 500 <= status_code < 600:
+            # 5xx server error dopo retry esauriti → PENDING, esito incerto
+            # La spesa POTREBBE essere stata creata nonostante il 5xx.
+            # Il ciclo successivo riconcilia via search_document.
+            fic_status = "create_error"
+            logger.warning(
+                "FIC create_expense errore server (HTTP %d) per %s — "
+                "esito incerto, riconciliazione",
+                status_code, path.name,
+            )
+        elif 400 <= status_code < 500:
+            # 4xx client error (validation, auth, not found) → FAILED terminale
             fic_status = "create_error"
             logger.exception(
                 "FIC create_expense rifiutato (HTTP %d) per %s",
                 status_code, path.name,
             )
         else:
-            # 5xx / 429 dopo retry esauriti → non terminale
-            fic_status = "network_delay"
-            logger.warning(
-                "FIC create_expense errore transitorio (HTTP %d) per %s — riprova",
+            # Altri codici inattesi → FAILED terminale
+            fic_status = "create_error"
+            logger.exception(
+                "FIC create_expense codice inatteso (HTTP %d) per %s",
                 status_code, path.name,
             )
         pipeline_result = PipelineResult(
             file=file_event,
-            status=DocumentStatus.FAILED if fic_status == "create_error" else DocumentStatus.PENDING,
+            status=DocumentStatus.PENDING
+                if status_code in (429,) or 500 <= status_code < 600
+                else DocumentStatus.FAILED,
             factum_status="parsed",
             fic_status=fic_status,
             fic_error=str(exc),
             document_type=doc_type_detected,
         )
+        if fic_status == "network_delay":
+            # 429: mark network_delay per retry automatico
+            queue.mark_network_delay(
+                file_event.sha256, str(exc), path=str(path),
+            )
         try:
             archive_failed_file(path, base_dir)
         except Exception as exc2:
             logger.warning("Fallito spostamento errore: %s", exc2)
         return pipeline_result
     except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError) as exc:
-        # Errore di rete/timeout dopo retry esauriti → non terminale
+        # Errore di rete/timeout dopo retry esauriti → PENDING, esito incerto
         logger.warning(
-            "FIC create_expense timeout/rete per %s — riprova", path.name,
+            "FIC create_expense timeout/rete per %s — "
+            "esito incerto, riconciliazione", path.name,
+        )
+        queue.mark_network_delay(
+            file_event.sha256, str(exc), path=str(path),
         )
         pipeline_result = PipelineResult(
             file=file_event,
             status=DocumentStatus.PENDING,
             factum_status="parsed",
-            fic_status="network_delay",
+            fic_status="create_error",
             fic_error=str(exc),
             document_type=doc_type_detected,
         )

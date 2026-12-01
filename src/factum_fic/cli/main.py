@@ -15,7 +15,7 @@ import typer
 from typer.core import TyperGroup
 
 from factum_fic import __version__
-from factum_fic.cli.ui import console, print_error, print_info, print_ok, print_result_table
+from factum_fic.cli.ui import console, print_error, print_info, print_ok, print_result_table, print_warning
 from factum_fic.config import load_settings, load_yaml_config
 from factum_fic.core.pipeline import ensure_dirs
 
@@ -208,6 +208,28 @@ def riprova_autofatture(
                     print_ok(f"    Autofattura creata: id={fic_self_invoice_id}")
                     riuscite += 1
 
+                except httpx.HTTPStatusError as exc:
+                    status = exc.response.status_code
+                    body = exc.response.text or ""
+                    if status in (409, 422) and (
+                        "already exists" in body.lower()
+                        or "esiste già" in body.lower()
+                        or "autofattura" in body.lower()
+                    ):
+                        # Autofattura già esistente → marca completata
+                        print_ok(
+                            "    Spesa %s ha già autofattura su FIC "
+                            "(HTTP %d) — marcata completata",
+                            expense_id, status,
+                        )
+                        queue.complete(sha, expense_id=expense_id)
+                        riuscite += 1
+                    else:
+                        print_error(
+                            f"    Autofattura ancora fallita per spesa "
+                            f"{expense_id}: HTTP {status}: {exc}"
+                        )
+                        fallite += 1
                 except Exception as exc:
                     print_error(
                         f"    Autofattura ancora fallita per spesa {expense_id}: {exc}"

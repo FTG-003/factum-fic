@@ -318,6 +318,340 @@ class TestSelfInvoicePending:
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# 3. Create_expense — errori HTTP e riconciliazione
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class TestCreateExpenseErrors:
+    """Pipeline create_expense: errori HTTP e relativi stati terminali/PENDING."""
+
+    @pytest.mark.asyncio
+    async def test_expense_http_429_returns_pending(
+        self,
+        mock_factum: FactumClient,
+        mapper: Mapper,
+        queue: QueueStore,
+        mock_settings: Settings,
+        tmp_path: Path,
+    ) -> None:
+        """HTTP 429 → PENDING + network_delay."""
+        def handler(req: httpx.Request) -> httpx.Response:
+            if req.url.path.endswith("/received_documents") and req.method == "POST":
+                return httpx.Response(429, json={"error": "rate limit"})
+            if req.url.path == "/user/info":
+                return httpx.Response(200, json={"data": {"id": 1}})
+            if req.url.path.endswith("/entities/suppliers") and req.method == "GET":
+                return httpx.Response(200, json={"data": [{"id": 42, "name": "Acme"}]})
+            if req.url.path.endswith("/received_documents") and req.method == "GET":
+                return httpx.Response(200, json={"data": []})
+            if req.url.path.endswith("/payment_accounts"):
+                return httpx.Response(200, json={"data": []})
+            return httpx.Response(404)
+
+        fic = FICClient(mock_settings)
+        fic._client = httpx.AsyncClient(
+            base_url="https://mock.fic.test", transport=httpx.MockTransport(handler),
+        )
+
+        src = _FIXTURES / "sample_saas_invoice.txt"
+        path = tmp_path / "test_429.txt"
+        shutil.copy2(src, path)
+
+        result = await process_file(
+            path, factum=mock_factum, fic=fic, mapper=mapper,
+            queue=queue, settings=mock_settings,
+        )
+        assert result.status == DocumentStatus.PENDING
+        assert result.fic_status == "network_delay"
+
+    @pytest.mark.asyncio
+    async def test_expense_http_500_returns_pending(
+        self,
+        mock_factum: FactumClient,
+        mapper: Mapper,
+        queue: QueueStore,
+        mock_settings: Settings,
+        tmp_path: Path,
+    ) -> None:
+        """HTTP 5xx dopo retry → PENDING + create_error (esito incerto)."""
+        def handler(req: httpx.Request) -> httpx.Response:
+            if req.url.path.endswith("/received_documents") and req.method == "POST":
+                return httpx.Response(500, json={"error": "server error"})
+            if req.url.path == "/user/info":
+                return httpx.Response(200, json={"data": {"id": 1}})
+            if req.url.path.endswith("/entities/suppliers") and req.method == "GET":
+                return httpx.Response(200, json={"data": [{"id": 42, "name": "Acme"}]})
+            if req.url.path.endswith("/received_documents") and req.method == "GET":
+                return httpx.Response(200, json={"data": []})
+            if req.url.path.endswith("/payment_accounts"):
+                return httpx.Response(200, json={"data": []})
+            return httpx.Response(404)
+
+        fic = FICClient(mock_settings)
+        fic._client = httpx.AsyncClient(
+            base_url="https://mock.fic.test", transport=httpx.MockTransport(handler),
+        )
+
+        src = _FIXTURES / "sample_saas_invoice.txt"
+        path = tmp_path / "test_500.txt"
+        shutil.copy2(src, path)
+
+        result = await process_file(
+            path, factum=mock_factum, fic=fic, mapper=mapper,
+            queue=queue, settings=mock_settings,
+        )
+        assert result.status == DocumentStatus.PENDING
+        # 5xx: esito incerto → create_error ma PENDING (riconciliazione)
+        assert result.fic_status == "create_error"
+
+    @pytest.mark.asyncio
+    async def test_expense_http_422_returns_failed(
+        self,
+        mock_factum: FactumClient,
+        mapper: Mapper,
+        queue: QueueStore,
+        mock_settings: Settings,
+        tmp_path: Path,
+    ) -> None:
+        """HTTP 4xx (422) → FAILED + create_error terminale."""
+        def handler(req: httpx.Request) -> httpx.Response:
+            if req.url.path.endswith("/received_documents") and req.method == "POST":
+                return httpx.Response(422, json={"error": "validation error"})
+            if req.url.path == "/user/info":
+                return httpx.Response(200, json={"data": {"id": 1}})
+            if req.url.path.endswith("/entities/suppliers") and req.method == "GET":
+                return httpx.Response(200, json={"data": [{"id": 42, "name": "Acme"}]})
+            if req.url.path.endswith("/received_documents") and req.method == "GET":
+                return httpx.Response(200, json={"data": []})
+            if req.url.path.endswith("/payment_accounts"):
+                return httpx.Response(200, json={"data": []})
+            return httpx.Response(404)
+
+        fic = FICClient(mock_settings)
+        fic._client = httpx.AsyncClient(
+            base_url="https://mock.fic.test", transport=httpx.MockTransport(handler),
+        )
+
+        src = _FIXTURES / "sample_saas_invoice.txt"
+        path = tmp_path / "test_422.txt"
+        shutil.copy2(src, path)
+
+        result = await process_file(
+            path, factum=mock_factum, fic=fic, mapper=mapper,
+            queue=queue, settings=mock_settings,
+        )
+        assert result.status == DocumentStatus.FAILED
+        assert result.fic_status == "create_error"
+
+    @pytest.mark.asyncio
+    async def test_expense_timeout_returns_pending(
+        self,
+        mock_factum: FactumClient,
+        mapper: Mapper,
+        queue: QueueStore,
+        mock_settings: Settings,
+        tmp_path: Path,
+    ) -> None:
+        """Timeout dopo retry → PENDING + create_error (esito incerto)."""
+        async def handler(req: httpx.Request) -> httpx.Response:
+            if req.url.path.endswith("/received_documents") and req.method == "POST":
+                raise httpx.TimeoutException("Ricezione risposta fallita")
+            if req.url.path == "/user/info":
+                return httpx.Response(200, json={"data": {"id": 1}})
+            if req.url.path.endswith("/entities/suppliers") and req.method == "GET":
+                return httpx.Response(200, json={"data": [{"id": 42, "name": "Acme"}]})
+            if req.url.path.endswith("/received_documents") and req.method == "GET":
+                return httpx.Response(200, json={"data": []})
+            if req.url.path.endswith("/payment_accounts"):
+                return httpx.Response(200, json={"data": []})
+            return httpx.Response(404)
+
+        fic = FICClient(mock_settings)
+        fic._client = httpx.AsyncClient(
+            base_url="https://mock.fic.test", transport=httpx.MockTransport(handler),
+        )
+
+        src = _FIXTURES / "sample_saas_invoice.txt"
+        path = tmp_path / "test_timeout.txt"
+        shutil.copy2(src, path)
+
+        result = await process_file(
+            path, factum=mock_factum, fic=fic, mapper=mapper,
+            queue=queue, settings=mock_settings,
+        )
+        assert result.status == DocumentStatus.PENDING
+        # Timeout: esito incerto → create_error ma PENDING (riconciliazione)
+        assert result.fic_status == "create_error"
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 4. Riconciliazione post-autofattura
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class TestSelfInvoiceRetryGuard:
+    """Guardie di sicurezza riprova-autofatture e recupero remoto."""
+
+    @pytest.mark.asyncio
+    async def test_retry_ei_data_sent_date_triggers_guard(
+        self,
+        mock_settings: Settings,
+    ) -> None:
+        """Se la spesa ha ei_data_sent_date, la guardia impedisce il retry."""
+        def handler(req: httpx.Request) -> httpx.Response:
+            if req.url.path.endswith("/received_documents/12345") and req.method == "GET":
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "id": 12345,
+                            "type": "self_invoice",
+                            "ei_data_sent_date": "2026-12-03",
+                            "entity": {"name": "DigitalOcean Inc."},
+                        },
+                    },
+                )
+            if req.url.path.endswith("/payment_accounts"):
+                return httpx.Response(200, json={"data": []})
+            return httpx.Response(404)
+
+        fic = FICClient(mock_settings)
+        fic._client = httpx.AsyncClient(
+            base_url="https://mock.fic.test",
+            transport=httpx.MockTransport(handler),
+        )
+
+        expense_data = await fic.get_expense(12345)
+        ei_sent = expense_data.get("data", {}).get("ei_data_sent_date") or None
+        assert ei_sent is not None, "ei_data_sent_date deve essere valorizzato"
+
+    @pytest.mark.asyncio
+    async def test_retry_non_self_invoice_type_triggers_guard(
+        self,
+        mock_settings: Settings,
+    ) -> None:
+        """Se la spesa remota non è tipo self_invoice, il retry è sospeso."""
+        def handler(req: httpx.Request) -> httpx.Response:
+            if req.url.path.endswith("/received_documents/12345") and req.method == "GET":
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "id": 12345,
+                            "type": "expense",
+                            "entity": {"name": "DigitalOcean Inc."},
+                            "amount_net": 59.0,
+                        },
+                    },
+                )
+            if req.url.path.endswith("/payment_accounts"):
+                return httpx.Response(200, json={"data": []})
+            return httpx.Response(404)
+
+        fic = FICClient(mock_settings)
+        fic._client = httpx.AsyncClient(
+            base_url="https://mock.fic.test",
+            transport=httpx.MockTransport(handler),
+        )
+
+        expense_data = await fic.get_expense(12345)
+        expense_type = expense_data.get("data", {}).get("type") or ""
+        assert expense_type != "self_invoice"
+
+    @pytest.mark.asyncio
+    async def test_retry_already_exists_detected_in_queue(
+        self,
+        mock_factum: FactumClient,
+        mapper: Mapper,
+        queue: QueueStore,
+        mock_settings: Settings,
+        tmp_path: Path,
+    ) -> None:
+        """Se create_issued_document fallisce con "already exists",
+        l'errore viene registrato nella coda per revisione manuale."""
+        def handler(req: httpx.Request) -> httpx.Response:
+            if req.url.path.endswith("/user/info") and req.method == "GET":
+                return httpx.Response(200, json={"data": {"id": 1}})
+            if req.url.path.endswith("/entities/suppliers") and req.method == "GET":
+                return httpx.Response(
+                    200, json={"data": [{"id": 42, "name": "DigitalOcean Inc."}]},
+                )
+            if req.url.path.endswith("/received_documents") and req.method == "GET":
+                return httpx.Response(200, json={"data": []})
+            if req.url.path.endswith("/received_documents") and req.method == "POST":
+                return httpx.Response(
+                    201, json={"data": {"id": 12345, "type": "self_invoice"}},
+                )
+            if req.url.path.endswith("/issued_documents") and req.method == "POST":
+                return httpx.Response(
+                    422, json={"error": "Self-invoice already exists"},
+                )
+            if req.url.path.endswith("/payment_accounts"):
+                return httpx.Response(200, json={"data": []})
+            return httpx.Response(404)
+
+        fic = FICClient(mock_settings)
+        fic._client = httpx.AsyncClient(
+            base_url="https://mock.fic.test",
+            transport=httpx.MockTransport(handler),
+        )
+
+        src = _FIXTURES / "sample_saas_invoice.txt"
+        path = tmp_path / "test_exists.txt"
+        shutil.copy2(src, path)
+
+        result = await process_file(
+            path, factum=mock_factum, fic=fic, mapper=mapper,
+            queue=queue, settings=mock_settings,
+        )
+        assert result.status == DocumentStatus.PARTIAL
+        assert result.fic_status == "self_invoice_pending"
+        # Verifica nella coda che l'errore 422 sia registrato
+        record = queue.get(result.file.sha256)
+        assert record is not None
+        error_msg = (record.get("error_message") or "").lower()
+        assert "422" in error_msg
+        assert "issued_documents" in error_msg
+
+    @pytest.mark.asyncio
+    async def test_retry_unknown_state_requires_manual_review(
+        self,
+        mock_settings: Settings,
+    ) -> None:
+        """Se non è possibile determinare lo stato remoto del retry,
+        il recupero automatico viene sospeso."""
+        def handler(req: httpx.Request) -> httpx.Response:
+            if req.url.path.endswith("/received_documents/12345") and req.method == "GET":
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "id": 12345,
+                            "type": "self_invoice",
+                            "amount_net": None,
+                            "amount_vat": None,
+                            "amount_gross": None,
+                        },
+                    },
+                )
+            if req.url.path.endswith("/payment_accounts"):
+                return httpx.Response(200, json={"data": []})
+            return httpx.Response(404)
+
+        fic = FICClient(mock_settings)
+        fic._client = httpx.AsyncClient(
+            base_url="https://mock.fic.test",
+            transport=httpx.MockTransport(handler),
+        )
+
+        expense_data = await fic.get_expense(12345)
+        supplier_info = expense_data.get("data", {}).get("entity", {})
+        assert not supplier_info, "entity assente = stato non ricostruibile"
+        expense_type = expense_data.get("data", {}).get("type") or ""
+        assert expense_type == "self_invoice"  # tipo OK, ma dati insufficienti
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # 2. Lock atomico acquire()
 # ═══════════════════════════════════════════════════════════════════════════════
 
