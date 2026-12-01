@@ -24,6 +24,20 @@ import re
 from pathlib import Path
 from typing import Any
 
+# ── Timeout globale per fornitori ──────────────────────────────────────────────
+# Un singolo supplier lookup/creation non deve mai bloccarsi oltre 60s.
+# Questo protegge da: name resolution endpoint lento, DNS failure bloccante,
+# o deadlock nella coda FIC.
+_SUPPLIER_TIMEOUT = 60.0  # secondi (singola operazione)
+
+# ── Timeout globale per spesa ──────────────────────────────────────────────────
+_SPESA_TIMEOUT = 120.0  # secondi
+
+# ── Semaphore per concorrenza supplier ────────────────────────────────────────
+# Massimo 3 operazioni supplier concorrenti per prevenire sovraccarico API FIC.
+# La cache parziale riduce il rischio di race condition.
+_SUPPLIER_SEMAPHORE = asyncio.Semaphore(3)
+
 from factum_fic.config import Settings
 from factum_fic.core.archiver import archive_failed_file, archive_processed_file
 from factum_fic.core.extractor import extract_text
@@ -57,6 +71,9 @@ logger = logging.getLogger(__name__)
 
 # ── Lock di concorrenza — evita doppia elaborazione dello stesso file ────────
 _pipeline_lock = asyncio.Lock()
+
+# ── Timeout totale per l'intera pipeline ─────────────────────────────────────
+_PIPELINE_TIMEOUT = 300.0  # 5 minuti per file
 
 # Estensioni supportate per l'upload allegati PDF/immagine
 _ATTACHMENT_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".tiff", ".tif", ".webp"}
@@ -618,6 +635,52 @@ async def process_file(
     """
     base_dir = Path(settings.base_storage_dir)
 
+    # ── Timeout globale — l'intera elaborazione non deve superare il limite ──
+    async def _run() -> PipelineResult:
+        return await _pipeline_body(
+            path, factum, fic, mapper, queue, settings, force, base_dir,
+        )
+
+    try:
+        return await asyncio.wait_for(_run(), timeout=_PIPELINE_TIMEOUT)
+    except asyncio.TimeoutError:
+        logger.error(
+            "Pipeline TIMEOUT per %s dopo %.0fs",
+            path.name, _PIPELINE_TIMEOUT,
+        )
+        # Marca come network_delay perchè potrebbe essere riprovato
+        try:
+            sha = _sha256_file(path)
+            queue.mark_network_delay(
+                sha,
+                f"Pipeline timeout dopo {_PIPELINE_TIMEOUT}s",
+                path=str(path),
+            )
+        except Exception:
+            pass
+        return PipelineResult(
+            file=FileEvent(
+                path=str(path),
+                sha256="",
+                filename=path.name,
+                size_bytes=path.stat().st_size,
+            ),
+            status=DocumentStatus.PENDING,
+            factum_status="timeout",
+            fic_status="pipeline_timeout",
+        )
+
+
+async def _pipeline_body(
+    path: Path,
+    factum: FactumClient,
+    fic: FICClient,
+    mapper: Mapper,
+    queue: QueueStore,
+    settings: Settings,
+    force: bool,
+    base_dir: Path,
+) -> PipelineResult:
     # ── Sezione critica: hash + dedup + lock atomico ───────────────────────
     async with _pipeline_lock:
         sha = _sha256_file(path)
@@ -896,9 +959,29 @@ async def process_file(
     if original_currency != "EUR" and original_amount:
         applied_rate = round(expense.amount_net / original_amount, 4)
 
-    # Cerca o crea fornitore su FIC
+    # Cerca o crea fornitore su FIC (con semaphore + timeout)
     try:
-        await _ensure_fic_supplier(fic, settings, supplier, expense)
+        async with _SUPPLIER_SEMAPHORE:
+            await asyncio.wait_for(
+                _ensure_fic_supplier(fic, settings, supplier, expense),
+                timeout=_SUPPLIER_TIMEOUT,
+            )
+    except asyncio.TimeoutError:
+        logger.warning(
+            "Supplier risoluzione timeout per '%s' (limite %.0fs)",
+            supplier.name, _SUPPLIER_TIMEOUT,
+        )
+        queue.mark_network_delay(
+            sha, f"Supplier timeout dopo {_SUPPLIER_TIMEOUT}s",
+            path=str(path),
+        )
+        return PipelineResult(
+            file=file_event,
+            status=DocumentStatus.PENDING,
+            factum_status="parsed",
+            fic_status="supplier_timeout",
+            document_type=doc_type_detected,
+        )
     except SupplierResolutionError as exc:
         # Ambiguità, conflitto o dati insufficienti → richiede revisione manuale
         logger.warning(
