@@ -305,7 +305,79 @@ class SupplierCache:
 _SUPPLIER_CACHE = SupplierCache()
 
 
-# ── Funzione principale di risoluzione ────────────────────────────────────────
+# ── Helper di compatibilità identità ────────────────────────────────────────
+
+
+def _check_identity_compatibility(
+    candidate: dict[str, Any],
+    *,
+    vat_norm: str,
+    name_cons: str,
+    country_iso: str,
+) -> tuple[str, str]:
+    """Verifica la compatibilità tra un candidato fornitore e i dati richiesti.
+
+    Centralizza tutti i controlli d'identità (VAT, nome conservativo, paese)
+    per garantire che cache e lookup remoto adottino le stesse regole.
+
+    Args:
+        candidate: Dizionario fornitore (cache o remoto).
+        vat_norm: VAT richiesto normalizzato (stringa vuota se non fornito).
+        name_cons: Nome richiesto normalizzato conservativamente.
+        country_iso: Paese richiesto (stringa vuota se non fornito).
+
+    Returns:
+        (status, message) dove status è:
+        - "ok": identità compatibile
+        - "conflict_name": VAT matcha ma nome conservativo diverge
+        - "conflict_country": VAT matcha ma paese diverge
+        - "unknown_vat": VAT richiesto ma candidato senza VAT → serve verifica
+        - "vat_mismatch": VAT richiesto diverso dal VAT candidato
+        - "no_vat": nessun VAT né richiesto né in candidato, solo nome matcha
+    """
+    c_vat = vat_normalized(candidate.get("vat_number"))
+    c_name_cons = normalize_conservative(candidate.get("name", ""))
+    c_country = (candidate.get("country_iso") or "").strip().upper()
+    req_country = country_iso.strip().upper() if country_iso else ""
+
+    # 1. Se VAT richiesto e candidato ha VAT: devono coincidere
+    if vat_norm and c_vat:
+        if c_vat != vat_norm:
+            return ("vat_mismatch",
+                    f"VAT candidato '{c_vat}' ≠ richiesto '{vat_norm}'")
+        # VAT matcha → verifica nome
+        if name_cons and c_name_cons and c_name_cons != name_cons:
+            return ("conflict_name",
+                    f"VAT '{vat_norm}' associato a '{candidate.get("name")}' "
+                    f"(cons='{c_name_cons}'), ma richiesto '{name_cons}'")
+        # Verifica paese
+        if req_country and c_country and c_country != req_country:
+            return ("conflict_country",
+                    f"VAT '{vat_norm}' ha paese '{c_country}' ma richiesto '{req_country}'")
+        return ("ok", "VAT match + nome/paese compatibili")
+
+    # 2. VAT richiesto ma candidato SENZA VAT → identità sconosciuta
+    if vat_norm and not c_vat:
+        return ("unknown_vat",
+                f"VAT richiesto '{vat_norm}' ma candidato senza partita IVA")
+
+    # 3. Nessun VAT richiesto: verifica nome conservativo
+    if name_cons and c_name_cons:
+        if c_name_cons != name_cons:
+            # Nome diverso — non può essere lo stesso fornitore
+            return ("conflict_name",
+                    f"Nome candidato '{candidate.get("name")}' (cons='{c_name_cons}') "
+                    f"≠ richiesto '{name_cons}'")
+        # Nome matcha — verifica paese se fornito
+        if req_country and c_country and c_country != req_country:
+            return ("conflict_country",
+                    f"Fornitore '{candidate.get("name")}' ha paese '{c_country}' "
+                    f"ma richiesto '{req_country}'")
+        return ("no_vat",
+                f"Solo nome conservativo matcha (nessun VAT)")
+
+    # 4. Nessun identificativo utile
+    return ("conflict_name", "Nessun dato compatibile")
 
 
 async def resolve_supplier(
@@ -364,76 +436,43 @@ async def resolve_supplier(
     name_cons = normalize_conservative(raw_name)
     name_expl = normalize_explorative(raw_name)
 
-    # ── Passo 1: cache check ──────────────────────────────────────────────
+    # ── Passo 1: cache check (tutti i controlli usano _check_identity_compatibility) ──
     # 1a. Cache per VAT (priorità assoluta)
     if vat_norm:
         cached = _SUPPLIER_CACHE.search_by_vat(company_id, vat_norm)
         if cached:
-            # Verifica compatibilità nome conservativo
-            fic_name = (cached.get("name") or "").strip()
-            fic_name_cons = normalize_conservative(fic_name)
-            if name_cons and fic_name_cons and name_cons != fic_name_cons:
-                # VAT matcha ma nome diverso → conflitto
-                logger.warning(
-                    "VAT CONFLICT (cache): '%s' (VAT=%s) ha nome cache '%s' "
-                    "diverso dal nome richiesto '%s'",
-                    raw_name, vat_norm, fic_name, raw_name,
+            status_ident, msg = _check_identity_compatibility(
+                cached, vat_norm=vat_norm, name_cons=name_cons, country_iso=country_iso,
+            )
+            if status_ident == "ok":
+                logger.debug("Cache HIT (VAT): %s → id=%s", vat_norm, cached.get("id"))
+                fic_name = (cached.get("name") or "").strip()
+                return SupplierResolution(
+                    entity_id=cached["id"],
+                    supplier_name=fic_name or raw_name,
+                    status="resolved",
                 )
-                raise SupplierResolutionError(
-                    f"Conflitto identificativo: il VAT '{vat_norm}' è associato "
-                    f"a '{fic_name}' in cache, ma il documento indica "
-                    f"'{raw_name}'. Revisione manuale richiesta.",
-                )
-            # Verifica compatibilità paese se fornito
-            if country_iso:
-                cached_country = (cached.get("country_iso") or "").strip().upper()
-                req_country = country_iso.strip().upper()
-                if cached_country and cached_country != req_country:
-                    logger.warning(
-                        "VAT COUNTRY CONFLICT (cache): VAT=%s ha paese cache '%s' "
-                        "diverso dal paese richiesto '%s'",
-                        vat_norm, cached_country, req_country,
-                    )
-                    raise SupplierResolutionError(
-                        f"Conflitto paese: il VAT '{vat_norm}' è associato "
-                        f"al paese '{cached_country}' in cache, ma il documento "
-                        f"indica '{req_country}'. Revisione manuale richiesta.",
-                    )
-            logger.debug("Cache HIT (VAT): %s → id=%s", vat_norm, cached.get("id"))
-            return SupplierResolution(
-                entity_id=cached["id"],
-                supplier_name=fic_name or raw_name,
-                status="resolved",
+            # Conflitti sul VAT cache hit sono bloccanti
+            logger.warning("VAT CONFLICT (cache): %s (%s)", msg, raw_name)
+            raise SupplierResolutionError(
+                f"Conflitto identificativo: {msg}. "
+                f"Revisione manuale richiesta.",
             )
 
     # 1b. Cache per nome CONSERVATIVO
-    # NOTA: se VAT è fornito, il candidato in cache DEVE avere un VAT
-    # corrispondente. Un candidato SENZA VAT in cache non è compatibile
-    # perché la sua identità fiscale è sconosciuta — serve verifica remota.
     if name_cons:
         cached_list = _SUPPLIER_CACHE.search_by_normalized_name(company_id, name_cons)
         if len(cached_list) == 1:
             cached = cached_list[0]
-            cached_vat = vat_normalized(cached.get("vat_number"))
-            if vat_norm and not cached_vat:
-                # VAT richiesto ma candidato senza VAT → non associabile
-                # senza verifica remota
+            status_ident, msg = _check_identity_compatibility(
+                cached, vat_norm=vat_norm, name_cons=name_cons, country_iso=country_iso,
+            )
+            if status_ident in ("ok", "no_vat"):
+                # ok: VAT matcha (nome già verificato da _check_identity)
+                # no_vat: né richiesto né candidato hanno VAT, solo nome matcha
                 logger.debug(
-                    "Cache conservative HIT ma candidato senza VAT: %s. "
-                    "Procedo con API lookup.",
-                    name_cons,
-                )
-            elif vat_norm and cached_vat and cached_vat != vat_norm:
-                # VAT richiesto diverso dal VAT in cache → skip
-                logger.debug(
-                    "Cache conservative HIT ma VAT diverge: "
-                    "cache=%s vs richiesto=%s. Procedo con API.",
-                    cached_vat, vat_norm,
-                )
-            elif not vat_norm:
-                # Nessun VAT nella richiesta → associazione per nome sicura
-                logger.debug(
-                    "Cache HIT (conservative): %s → id=%s", name_cons, cached.get("id")
+                    "Cache HIT (conservative): %s → id=%s (status=%s)",
+                    name_cons, cached.get("id"), status_ident,
                 )
                 fic_name = (cached.get("name") or "").strip()
                 return SupplierResolution(
@@ -441,18 +480,11 @@ async def resolve_supplier(
                     supplier_name=fic_name or raw_name,
                     status="resolved",
                 )
-            else:
-                # VAT in cache matcha VAT richiesto → associazione sicura
-                logger.debug(
-                    "Cache HIT (conservative, VAT match): %s → id=%s",
-                    name_cons, cached.get("id"),
-                )
-                fic_name = (cached.get("name") or "").strip()
-                return SupplierResolution(
-                    entity_id=cached["id"],
-                    supplier_name=fic_name or raw_name,
-                    status="resolved",
-                )
+            # unknown_vat / vat_mismatch / conflict_* → procedi con API
+            logger.debug(
+                "Cache conservative HIT ma %s (%s). Procedo con API.",
+                status_ident, msg,
+            )
         elif len(cached_list) > 1:
             logger.warning(
                 "Cache AMBIGUOUS (conservative): %s → %d candidati",
@@ -470,20 +502,18 @@ async def resolve_supplier(
         if len(cached_expl_list) >= 1:
             matched = []
             for c in cached_expl_list:
-                c_name = (c.get("name") or "").strip()
-                c_name_cons = normalize_conservative(c_name)
+                c_name_cons = normalize_conservative(c.get("name", ""))
                 if name_cons and c_name_cons == name_cons:
-                    # Verifica compatibilità VAT
-                    if vat_norm:
-                        c_vat = vat_normalized(c.get("vat_number"))
-                        if c_vat and c_vat != vat_norm:
-                            # VAT diverge: non fidarti del solo nome
-                            continue
-                        if not c_vat:
-                            # Candidato senza VAT → non associabile senza
-                            # verifica remota (identità fiscale sconosciuta)
-                            continue
-                    matched.append(c)
+                    status_ident, msg = _check_identity_compatibility(
+                        c, vat_norm=vat_norm, name_cons=name_cons, country_iso=country_iso,
+                    )
+                    if status_ident in ("ok", "no_vat"):
+                        matched.append(c)
+                    else:
+                        logger.debug(
+                            "Cache explorative: skip '%s' per %s",
+                            c.get("name", "?"), status_ident,
+                        )
             if len(matched) == 1:
                 m = matched[0]
                 logger.debug(
@@ -497,14 +527,12 @@ async def resolve_supplier(
                     status="resolved",
                 )
             if vat_norm:
-                # VAT è stato fornito ma nessun candidato ha VAT corrispondente.
                 logger.debug(
                     "Cache explorative: %d candidati ma nessun VAT matcha %s. "
                     "Procedo con API lookup.",
                     len(cached_expl_list), vat_norm,
                 )
             elif len(cached_expl_list) == 1:
-                # Un solo candidato, no VAT, conservative non matcha → ambiguità
                 logger.warning(
                     "Cache EXPLORATIVE ONLY: '%s' matcha solo esplorativamente "
                     "'%s' (conservative non matcha). Richiesta revisione.",
@@ -539,23 +567,20 @@ async def resolve_supplier(
             ) from exc
 
         if fic_result:
-            # Verifica compatibilità nome
-            fic_name = (fic_result.get("name") or "").strip()
-            fic_name_cons = normalize_conservative(fic_name)
-            if name_cons and fic_name_cons and name_cons != fic_name_cons:
-                # Conflitto: il VAT matcha ma il nome conservativo è diverso
+            status_ident, msg = _check_identity_compatibility(
+                fic_result, vat_norm=vat_norm, name_cons=name_cons, country_iso=country_iso,
+            )
+            if status_ident != "ok":
                 logger.warning(
-                    "VAT CONFLICT: '%s' (VAT=%s) ha nome FIC '%s' (cons='%s') "
-                    "diverso dal nome richiesto '%s' (cons='%s')",
-                    raw_name, vat_norm, fic_name, fic_name_cons,
-                    raw_name, name_cons,
+                    "VAT CONFLICT (API): %s per VAT=%s, nome richiesto=%s",
+                    msg, vat_norm, raw_name,
                 )
                 raise SupplierResolutionError(
-                    f"Conflitto identificativo: il VAT '{vat_norm}' è associato "
-                    f"a '{fic_name}' su FIC, ma il documento indica '{raw_name}'. "
+                    f"Conflitto identificativo: {msg}. "
                     f"Revisione manuale richiesta.",
                 )
             _SUPPLIER_CACHE.put(company_id, fic_result)
+            fic_name = (fic_result.get("name") or "").strip()
             return SupplierResolution(
                 entity_id=fic_result["id"],
                 supplier_name=fic_name or raw_name,
@@ -587,19 +612,18 @@ async def resolve_supplier(
         # 3a: match conservativo esatto → auto-associazione
         if len(cons_candidates) == 1:
             supplier = cons_candidates[0]
-            # Se la richiesta ha un VAT ma il candidato remoto non ne ha,
-            # l'identità fiscale non è verificabile → richiedi revisione
-            supplier_vat = vat_normalized(supplier.get("vat_number"))
-            if vat_norm and not supplier_vat:
+            status_ident, msg = _check_identity_compatibility(
+                supplier, vat_norm=vat_norm, name_cons=name_cons, country_iso=country_iso,
+            )
+            if status_ident not in ("ok", "no_vat"):
+                # unknown_vat / vat_mismatch / conflict_* → revisione
                 logger.warning(
-                    "Supplier '%s' matcha conservative ma VAT remoto assente: "
-                    "richiesto %s. Revisione manuale richiesta.",
-                    raw_name, vat_norm,
+                    "Supplier '%s' matcha conservative ma %s: %s",
+                    raw_name, status_ident, msg,
                 )
                 raise SupplierResolutionError(
-                    f"Fornitore '{raw_name}' trovato su FIC senza partita IVA "
-                    f"ma il documento specifica VAT '{vat_norm}'. "
-                    f"Impossibile verificare identità. Revisione manuale richiesta.",
+                    f"Fornitore '{raw_name}' trovato su FIC ma {msg}. "
+                    f"Revisione manuale richiesta.",
                 )
             _SUPPLIER_CACHE.put(company_id, supplier)
             fic_name = (supplier.get("name") or "").strip()

@@ -48,6 +48,7 @@ from factum_fic.core.mapper import Mapper
 from factum_fic.core.models import (
     CurrencyConversionError,
     DocumentStatus,
+    DocumentType,
     FactumAuthError,
     FactumInsufficientCreditsError,
     FactumNetworkError,
@@ -506,8 +507,17 @@ async def _check_fic_exists(
             date=expense.date,
             invoice_number=expense.invoice_number,
         )
-    except Exception:
-        return None  # fallback silenzioso: procedi con creazione
+    except Exception as exc:
+        # Una ricerca fallita non equivale a un risultato assente.
+        # Se l'API non risponde, non possiamo garantire che il documento
+        # non esista già → stato non-terminale per riprovare.
+        logger.warning(
+            "Ricerca duplicati FIC fallita per %s: %s. Sospensione.",
+            expense.description, exc,
+        )
+        raise SupplierLookupError(
+            f"Ricerca duplicati FIC non disponibile: {exc}"
+        ) from exc
 
     if existing is not None:
         doc_id = existing.get("id")
@@ -923,6 +933,36 @@ async def _pipeline_body(
     # Mappatura
     result = factum_resp.result
     doc_type_detected = mapper.detect_document_type(result)
+
+    # Se il tipo documento è indeterminabile (né paese né VAT forniti),
+    # blocca e richiedi revisione manuale invece di defaultare a spesa.
+    if doc_type_detected == DocumentType.UNKNOWN:
+        logger.warning(
+            "Tipo documento indeterminato per %s: né partita IVA né paese "
+            "del fornitore disponibili. Revisione manuale richiesta.",
+            path.name,
+        )
+        err_msg = (
+            f"Impossibile determinare se '{result.supplier_name or '?'}' "
+            f"sia un fornitore estero (autofattura) o nazionale (spesa): "
+            f"né partita IVA né paese disponibili. "
+            f"Inserisci manualmente la partita IVA o il paese del fornitore "
+            f"e rielabora il documento."
+        )
+        queue.mark_failed(sha, err_msg)
+        try:
+            archive_failed_file(path, base_dir)
+        except Exception as exc2:
+            logger.warning("Fallito spostamento errore: %s", exc2)
+        return PipelineResult(
+            file=file_event,
+            status=DocumentStatus.FAILED,
+            factum_status="parsed",
+            fic_status="classification_unknown",
+            fic_error=err_msg,
+            document_type=DocumentType.UNKNOWN,
+        )
+
     supplier = mapper.build_supplier(result)
     expense = mapper.build_expense(result, supplier=supplier)
 
@@ -1033,11 +1073,27 @@ async def _pipeline_body(
         return pipeline_result
 
     # Pre-verifica esistenza documento su FIC (opzionale)
-    existing_check = await _check_fic_exists(
-        fic, expense, sha, queue, path, settings,
-    )
-    if existing_check is not None:
-        return existing_check
+    try:
+        existing_check = await _check_fic_exists(
+            fic, expense, sha, queue, path, settings,
+        )
+        if existing_check is not None:
+            return existing_check
+    except SupplierLookupError as exc:
+        # Ricerca duplicati FIC non disponibile → non terminale, riprova
+        logger.warning(
+            "Ricerca duplicati FIC non disponibile per %s: %s. Sospensione.",
+            path.name, exc,
+        )
+        queue.mark_network_delay(sha, str(exc), path=str(path))
+        return PipelineResult(
+            file=file_event,
+            status=DocumentStatus.PENDING,
+            factum_status="parsed",
+            fic_status="search_document_error",
+            fic_error=str(exc),
+            document_type=doc_type_detected,
+        )
 
     # ── Creazione su FIC ──────────────────────────────────────────────────
     # Crea la spesa, poi eventualmente l'autofattura SDI

@@ -80,6 +80,8 @@ def _mock_fic_transport_si_fail() -> httpx.MockTransport:
             )
         if request.url.path.endswith("/entities/suppliers") and request.method == "POST":
             return httpx.Response(201, json={"data": {"id": 99, "name": "Fornitore"}})
+        if request.url.path.endswith("/received_documents") and request.method == "GET":
+            return httpx.Response(200, json={"data": []})
         if request.url.path.endswith("/received_documents") and request.method == "POST":
             return httpx.Response(
                 201,
@@ -104,6 +106,8 @@ def _mock_fic_transport_ok() -> httpx.MockTransport:
             return httpx.Response(
                 200, json={"data": [{"id": 42, "name": "DigitalOcean Inc."}]},
             )
+        if request.url.path.endswith("/received_documents") and request.method == "GET":
+            return httpx.Response(200, json={"data": []})
         if request.url.path.endswith("/received_documents") and request.method == "POST":
             return httpx.Response(
                 201, json={"data": {"id": 12345, "type": "expense"}},
@@ -545,9 +549,16 @@ def mock_fic_ok_retry(mock_settings: Settings) -> FICClient:
         if request.url.path == "/user/info" and request.method == "GET":
             return httpx.Response(200, json={"data": {"id": 1}})
         if request.url.path.endswith("/entities/suppliers") and request.method == "GET":
+            # Simula che FIC abbia il fornitore con VAT (match esatto)
             return httpx.Response(
-                200, json={"data": [{"id": 42, "name": "Hetzner Online GmbH"}]},
+                200, json={"data": [{
+                    "id": 42, "name": "Hetzner Online GmbH",
+                    "vat_number": "DE812871812",
+                    "country_iso": "DE",
+                }]},
             )
+        if request.url.path.endswith("/received_documents") and request.method == "GET":
+            return httpx.Response(200, json={"data": []})
         if request.url.path.endswith("/received_documents") and request.method == "POST":
             return httpx.Response(
                 201, json={"data": {"id": 777, "type": "expense"}},

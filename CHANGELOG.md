@@ -12,6 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **SDI XML autofattura riconosciuta:** se l'XML importato contiene già un
   TipoDocumento TD16/TD17/TD18/TD19 (autofattura già emessa via SDI),
   il sistema salta la generazione e registra solo la spesa. (CR-005 P0)
+- **Gate classificazione UNKNOWN:** se né partita IVA né paese del fornitore
+  sono disponibili, il sistema blocca l'elaborazione e richiede revisione
+  manuale, invece di defaultare a spesa diretta. (v1.1.0)
+- **Controllo identità centralizzato:** nuova funzione
+  `_check_identity_compatibility()` usata da tutti i 5 codepath
+  (cache VAT, cache conservative, cache explorative, API VAT, API nome).
 - **Credits:** contributo @devcaiada alla review CR-004/CR-005.
 
 ### Changed
@@ -28,6 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **CORRETTO (cache VAT):** Il cache hit per VAT verifica ora la compatibilità
   del nome conservativo e del paese. (CR-006)
 - **Rimosso:** mapping euristico N6.x da `extractors.py`.
+- **Rimosso:** euristica nomi vendor (`aws`, `amazon`, `github`, …) da
+  `detect_document_type()` — senza paese o VAT, il sistema non indovina
+  più la residenza del fornitore. (v1.1.0)
+- **`_check_fic_exists`:** una ricerca duplicati FIC fallita (errore API)
+  non viene più interpretata come "documento assente" — solleva
+  eccezione e sospende l'elaborazione. (v1.1.0)
 
 ### Fixed
 
@@ -45,6 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   remota API.
 - **Cache VAT compatibilità:** il match su VAT in cache verifica ora anche
   nome conservativo e paese — conflitto → revisione manuale.
+- **Classificazione incerta:** documento senza paese né VAT → status FAILED
+  con `fic_status="classification_unknown"` e messaggio esplicito.
 
 ### Known limitations
 
@@ -56,6 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   la generazione dell'autofattura richiede revisione manuale (ValueError).
 - Solo codici N6.x presenti nell'XML SDI sono gestiti; altri codici Natura
   IVA passano inalterati e non influenzano la classificazione.
+- La classificazione `UNKNOWN` richiede che l'utente inserisca manualmente
+  la partita IVA o il paese del fornitore e rielabori il documento.
 
 ## [0.2.0] — 2026-08-17
 

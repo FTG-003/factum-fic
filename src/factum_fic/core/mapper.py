@@ -169,12 +169,11 @@ class Mapper:
         if vat and not vat.startswith("IT"):
             return DocumentType.SELF_INVOICE
 
-        # Fallback: se il nome del fornitore matcha vendor noti esteri
-        name = (result.supplier_name or "").lower()
-        if any(k in name for k in ("aws", "amazon", "github", "openai", "digitalocean", "hetzner", "openrouter")):
-            return DocumentType.SELF_INVOICE
-
-        return DocumentType.EXPENSE
+        # Nessuna informazione sufficiente per determinare la residenza
+        # del fornitore → segnala incertezza. Non possiamo decidere se
+        # sia una spesa diretta o un'autofattura: mancano sia il paese
+        # che la partita IVA.
+        return DocumentType.UNKNOWN
 
     # ── Classificazione SDI (TD17 / TD18 / TD19) ─────────────────────
 

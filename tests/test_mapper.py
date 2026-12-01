@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -178,7 +178,7 @@ async def test_convert_currency_usd_to_eur() -> None:
         mock_instance = AsyncMock()
         response_mock = AsyncMock()
         response_mock.status_code = 200
-        response_mock.raise_for_status = AsyncMock()
+        response_mock.raise_for_status = MagicMock()
         response_mock.json = lambda: mock_response
         mock_instance.get.return_value = response_mock
         mock_client.return_value.__aenter__.return_value = mock_instance

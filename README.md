@@ -187,6 +187,11 @@ Quando compri da un fornitore estero, serve un'autofattura. Factum-FIC sceglie q
 >
 > Se Factum-FIC non può determinare la natura dell'operazione, il file
 > viene sospeso in `da_verificare/` per revisione manuale.
+>
+> Se la fattura non indica né la partita IVA né il paese del fornitore,
+> Factum-FIC **non indovina** la residenza fiscale ma sospende il file in
+> `da_verificare/` con lo stato `classification_unknown` — inserisci
+> manualmente i dati del fornitere e rielabora.
 
 ---
 
