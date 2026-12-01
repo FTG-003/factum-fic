@@ -118,6 +118,22 @@ def parse_sdi_xml(xml_bytes: bytes) -> FactumParseResult:
         (dati_gen.findtext("Divisa") if dati_gen is not None else None) or "EUR"
     ).upper()
 
+    # TipoDocumento originale SDI (TD01-TD28). Se il XML è già un'autofattura
+    # (TD16, TD17, TD18, TD19), la pipeline non deve generarne un'altra.
+    sdi_tipo_documento = (
+        (dati_gen.findtext("TipoDocumento") or "").strip().upper()
+        if dati_gen is not None
+        else ""
+    )
+    # Se l'XML è già un'autofattura SDI, conserva il tipo originale nei raw
+    # per evitare doppia generazione in pipeline. TD16 = reverse charge interno
+    # (fuori perimetro se non supportato), TD17/TD18/TD19 = autofattura.
+    sdi_self_invoice_types = {"TD16", "TD17", "TD18", "TD19"}
+    if sdi_tipo_documento in sdi_self_invoice_types:
+        operation_nature = "already_self_invoice"
+    else:
+        operation_nature = "unknown"
+
     # ── 3. Importi e IVA (DatiRiepilogo o ImportoTotaleDocumento) ─────
     riepiloghi = root.findall(".//DatiRiepilogo")
     subtotal = 0.0
@@ -161,6 +177,15 @@ def parse_sdi_xml(xml_bytes: bytes) -> FactumParseResult:
     is_foreign_supplier = cedente_country != "IT"
     is_reverse_charge = has_n6 or (is_foreign_supplier and vat_amount == 0.0)
 
+    # I codici Natura IVA N6.x (N6.1=N6.9) NON determinano il TipoDocumento
+    # SDI. N6.1 = rottami, N6.2 = oro, N6.3 = subappalto edile. Non esiste
+    # corrispondenza con TD17 (servizi estero), TD18 (beni intra-UE) o TD19
+    # (beni art. 17 c.2). La natura economica dell'operazione va sempre
+    # verificata manualmente.
+    # operation_nature è già impostata sopra: "already_self_invoice" se
+    # TipoDocumento è TD16/TD17/TD18/TD19, altrimenti "unknown".
+    # Non sovrascrivere qui.
+
     logger.info(
         "SDI XML parsed: %s — P.IVA %s — n. %s del %s — "
         "netto %.2f / IVA %.2f / totale %.2f %s — "
@@ -187,6 +212,7 @@ def parse_sdi_xml(xml_bytes: bytes) -> FactumParseResult:
         supplier_address=supplier_address,
         invoice_date=invoice_date,
         invoice_number=invoice_number,
+        operation_nature=operation_nature,
         raw={
             "amount_net": subtotal,
             "amount_vat": vat_amount,
@@ -196,6 +222,7 @@ def parse_sdi_xml(xml_bytes: bytes) -> FactumParseResult:
             "invoice_date": invoice_date,
             "is_reverse_charge": is_reverse_charge,
             "nature": nature_list,  # codici Natura SDI per audit
+            "sdi_tipo_documento": sdi_tipo_documento,  # TD01-TD28 originale
         },
     )
 

@@ -136,7 +136,6 @@ class FICClient:
             "name": self._payment_account_name_resolved or "—",
         }
 
-    @selective_retry
     async def create_supplier(self, supplier: FICCreateSupplierRequest) -> dict[str, Any]:
         """Crea un fornitore su Fatture in Cloud.
 
@@ -154,9 +153,16 @@ class FICClient:
         response.raise_for_status()
         return response.json()
 
+    # ── Supplier lookup helpers ──────────────────────────────────────────
+
     @selective_retry
     async def search_supplier(self, name: str, vat_number: str | None = None) -> dict[str, Any] | None:
         """Cerca un fornitore esistente per partita IVA o nome.
+
+        .. deprecated::
+            Usa ``search_supplier_by_vat`` o ``search_suppliers_by_name``
+            dal modulo ``factum_fic.core.supplier`` per una risoluzione
+            più robusta (normalizzazione, cache, ambiguità).
 
         Ordine di ricerca:
           1. Per partita IVA (se fornita)
@@ -167,19 +173,27 @@ class FICClient:
         """
         # 1. Cerca per partita IVA
         if vat_number:
-            params: dict[str, str] = {"field": "vat_number", "query": vat_number}
-            response = await self._client.get(
-                f"/c/{self._company_id}/entities/suppliers",
-                params=params,
-            )
-            response.raise_for_status()
-            data = response.json()
-            entities = data.get("data", [])
-            if entities:
-                return entities[0]
+            result = await self.search_supplier_by_vat(vat_number)
+            if result:
+                return result
 
         # 2. Fallback: cerca per nome
-        params = {"field": "name", "query": name}
+        results = await self.search_suppliers_by_name(name)
+        if results:
+            return results[0]
+        return None
+
+    @selective_retry
+    async def search_supplier_by_vat(self, vat_number: str) -> dict[str, Any] | None:
+        """Cerca un fornitore su FIC per partita IVA esatta.
+
+        Args:
+            vat_number: Partita IVA normalizzata (es. "IE9927329B", "DE812542575").
+
+        Returns:
+            Il fornitore se trovato, None altrimenti.
+        """
+        params: dict[str, str] = {"field": "vat_number", "query": vat_number}
         response = await self._client.get(
             f"/c/{self._company_id}/entities/suppliers",
             params=params,
@@ -189,17 +203,33 @@ class FICClient:
         entities = data.get("data", [])
         if not entities:
             return None
-        # Verifica che il nome del fornitore corrisponda (case-insensitive).
-        # FIC API con field=name NON fa exact match: può restituire
-        # risultati non pertinenti (es. primo alfabetico). Se il nome
-        # non corrisponde, restituiamo None per forzare la creazione.
-        name_lower = name.lower().strip()
-        for entity in entities:
-            entity_name = (entity.get("name") or "").lower().strip()
-            if entity_name == name_lower or name_lower in entity_name or entity_name in name_lower:
-                return entity
-        # Nessun match esatto: forza creazione nuova anagrafica
-        return None
+        return entities[0]
+
+    @selective_retry
+    async def search_suppliers_by_name(self, name: str) -> list[dict[str, Any]]:
+        """Cerca fornitori su FIC per nome (case-insensitive).
+
+        Restituisce **tutti** i risultati, non solo il primo.
+        Il chiamante (``supplier.resolve_supplier``) gestisce la
+        normalizzazione e l'ambiguità.
+
+        Args:
+            name: Nome del fornitore (può essere parziale).
+
+        Returns:
+            Lista di fornitori matchati (vuota se nessun match).
+        """
+        params = {"field": "name", "query": name}
+        response = await self._client.get(
+            f"/c/{self._company_id}/entities/suppliers",
+            params=params,
+        )
+        response.raise_for_status()
+        data = response.json()
+        entities = data.get("data", [])
+        if not entities:
+            return []
+        return list(entities)
 
     # ── Ricerca documento esistente ────────────────────────────────────────────
 
@@ -355,7 +385,6 @@ class FICClient:
 
     # ── Creazione documento ───────────────────────────────────────────────────
 
-    @selective_retry
     async def create_issued_document(
         self,
         doc: FICCreateIssuedDocumentRequest,
@@ -437,7 +466,6 @@ class FICClient:
         data = response.json()
         return FICIssuedDocumentResponse(**data.get("data", {}))
 
-    @selective_retry
     async def create_expense(
         self,
         expense: FICCreateExpenseRequest,

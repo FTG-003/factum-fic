@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
+import threading
 from pathlib import Path
 
 import pytest
@@ -31,62 +31,76 @@ def mock_settings_for_watcher(watch_dir: Path) -> Settings:
     )
 
 
-async def test_watcher_rileva_file(
+def _wait_for_file(watch_dir: Path, filename: str, timeout: float = 5.0) -> Path | None:
+    """Aspetta che un file compaia nella directory, poll ogni 0.1s."""
+    import time
+    start = time.monotonic()
+    while time.monotonic() - start < timeout:
+        candidate = watch_dir / filename
+        if candidate.exists():
+            return candidate
+        time.sleep(0.1)
+    return None
+
+
+def test_watcher_rileva_file(
+    watch_dir: Path,
     mock_settings_for_watcher: Settings,
 ) -> None:
-    """Il watcher rileva un nuovo file nella cartella monitorata.
-
-    Verifica che il callback venga chiamato con il path corretto.
-    """
+    """Il watcher rileva un nuovo file nella cartella monitorata."""
     detected_paths: list[Path] = []
+    lock = threading.Lock()
 
-    async def _callback(path: Path) -> None:
-        detected_paths.append(path)
-
-    # Usa un wrapper sincrono per watchdog
     def sync_callback(path: Path) -> None:
-        asyncio.run(_callback(path))
+        with lock:
+            detected_paths.append(path)
 
     daemon = WatcherDaemon(mock_settings_for_watcher, sync_callback)
     daemon.start()
 
-    # Simula un nuovo file nella cartella
     dst = Path(mock_settings_for_watcher.watch_dir) / "test_invoice.txt"
     dst.write_text("contenuto test fattura digitalocean inc. 59.00 USD")
 
-    # Aspetta che watchdog rilevi
-    await asyncio.sleep(1.5)
+    import time
+    start = time.monotonic()
+    while time.monotonic() - start < 5.0:
+        with lock:
+            if len(detected_paths) >= 1:
+                break
+        time.sleep(0.1)
 
     daemon.stop()
 
-    # Verifica che il callback sia stato chiamato
-    assert len(detected_paths) >= 1
+    assert len(detected_paths) >= 1, \
+        f"Nessun file rilevato dopo 5s. watch_dir={watch_dir}, creato={dst.exists()}"
     assert detected_paths[0].name == "test_invoice.txt"
 
 
-async def test_watcher_ignora_non_pdf(
+def test_watcher_ignora_non_pdf(
     mock_settings_for_watcher: Settings,
 ) -> None:
     """Il watcher ignora file con estensione non supportata."""
     detected_paths: list[Path] = []
+    lock = threading.Lock()
 
     def sync_callback(path: Path) -> None:
-        detected_paths.append(path)
+        with lock:
+            detected_paths.append(path)
 
     daemon = WatcherDaemon(mock_settings_for_watcher, sync_callback)
     daemon.start()
 
-    # File .tmp ignorato
     src = Path(mock_settings_for_watcher.watch_dir) / "temp.crdownload"
     src.write_text("temp")
 
-    await asyncio.sleep(1.5)
+    import time
+    time.sleep(0.5)
     daemon.stop()
 
     assert len(detected_paths) == 0
 
 
-async def test_watcher_start_stop(
+def test_watcher_start_stop(
     mock_settings_for_watcher: Settings,
 ) -> None:
     """Il watcher si avvia e si arresta senza errori."""
@@ -94,7 +108,6 @@ async def test_watcher_start_stop(
     daemon.start()
     assert daemon.watch_dir == Path(mock_settings_for_watcher.watch_dir).resolve()
     daemon.stop()
-    # Dopo stop, dovrebbe essere possibile riavviare
     daemon.start()
     daemon.stop()
-    assert True  # nessuna eccezione = test passato
+    assert True

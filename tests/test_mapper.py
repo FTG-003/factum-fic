@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -178,7 +178,7 @@ async def test_convert_currency_usd_to_eur() -> None:
         mock_instance = AsyncMock()
         response_mock = AsyncMock()
         response_mock.status_code = 200
-        response_mock.raise_for_status = AsyncMock()
+        response_mock.raise_for_status = MagicMock()
         response_mock.json = lambda: mock_response
         mock_instance.get.return_value = response_mock
         mock_client.return_value.__aenter__.return_value = mock_instance
@@ -208,64 +208,122 @@ async def test_convert_currency_api_failure() -> None:
 # ── Self-invoice SDI classification tests ────────────────────────────────────
 
 
-def test_classify_td17_extra_ue(mapper: Mapper) -> None:
-    """Fornitore Extra-UE (US) → TD17."""
+def test_classify_td17_service_known(mapper: Mapper) -> None:
+    """Servizio da fornitore noto con operation_nature='service' → TD17.
+
+    Dal CR-004: il nome del fornitore da solo NON basta per la
+    classificazione fiscale. Serve SEMPRE operation_nature esplicita.
+    """
     result = FactumParseResult(
         supplier_name="AWS Inc.",
         supplier_vat="",
         supplier_country="US",
+        operation_nature="service",
+    )
+    assert mapper.classify_self_invoice_type(result) == SelfInvoiceType.TD17
+
+    result2 = FactumParseResult(
+        supplier_name="Hetzner Online GmbH",
+        supplier_vat="DE812542575",
+        supplier_country="DE",
+        operation_nature="service",
+    )
+    assert mapper.classify_self_invoice_type(result2) == SelfInvoiceType.TD17
+
+    result3 = FactumParseResult(
+        supplier_name="Stripe Payments Europe Ltd",
+        supplier_vat="IE3542915EH",
+        supplier_country="IE",
+        operation_nature="service",
+    )
+    assert mapper.classify_self_invoice_type(result3) == SelfInvoiceType.TD17
+
+
+def test_classify_td17_service_explicit(mapper: Mapper) -> None:
+    """Servizio da fornitore estero con operation_nature='service' → TD17.
+
+    Qualsiasi fornitore (noto o sconosciuto) con operation_nature
+    esplicita 'service' deve essere classificato TD17.
+    """
+    result = FactumParseResult(
+        supplier_name="Swiss Vendor AG",
+        supplier_vat="",
+        supplier_country="CH",
+        operation_nature="service",
     )
     assert mapper.classify_self_invoice_type(result) == SelfInvoiceType.TD17
 
 
-def test_classify_td17_extra_ue_switzerland(mapper: Mapper) -> None:
-    """Fornitore Svizzera (CH, non UE) → TD17."""
+def test_classify_td18_goods_intra_eu(mapper: Mapper) -> None:
+    """Beni intra-UE con operation_nature='goods_intra_eu' → TD18.
+
+    TD18 è SOLO per acquisti intracomunitari di BENI (art. 46 DL 331/1993).
+    """
+    result = FactumParseResult(
+        supplier_name="German GmbH",
+        supplier_vat="DE123456789",
+        supplier_country="DE",
+        operation_nature="goods_intra_eu",
+    )
+    assert mapper.classify_self_invoice_type(result) == SelfInvoiceType.TD18
+
+
+def test_classify_td19_goods_art_17_c2_extra_ue(mapper: Mapper) -> None:
+    """Beni extra-UE/art. 17 c. 2 con operation_nature='goods_art_17_c2' → TD19."""
+    result = FactumParseResult(
+        supplier_name="Swiss Vendor AG",
+        supplier_vat="",
+        supplier_country="CH",
+        operation_nature="goods_art_17_c2",
+    )
+    assert mapper.classify_self_invoice_type(result) == SelfInvoiceType.TD19
+
+
+def test_classify_td19_goods_art_17_c2_ue(mapper: Mapper) -> None:
+    """Beni intra-UE già presenti in Italia → TD19.
+
+    Un fornitore UE (con o senza P.IVA) che vende beni già in Italia
+    (art. 17 c. 2) → TD19, NON TD18.
+    """
+    result = FactumParseResult(
+        supplier_name="Spanish Vendor",
+        supplier_vat="",
+        supplier_country="ES",
+        operation_nature="goods_art_17_c2",
+    )
+    assert mapper.classify_self_invoice_type(result) == SelfInvoiceType.TD19
+
+
+def test_classify_unknown_nature_raises(mapper: Mapper) -> None:
+    """Natura sconosciuta → ValueError (anche per fornitori noti).
+
+    Dal CR-004: il nome del fornitore da solo NON basta. Serve SEMPRE
+    operation_nature esplicita per la classificazione fiscale.
+    """
     result = FactumParseResult(
         supplier_name="Swiss Vendor AG",
         supplier_vat="",
         supplier_country="CH",
     )
-    assert mapper.classify_self_invoice_type(result) == SelfInvoiceType.TD17
+    with pytest.raises(ValueError, match="Natura operazione sconosciuta"):
+        mapper.classify_self_invoice_type(result)
 
-
-def test_classify_td18_intra_ue_with_vat(mapper: Mapper) -> None:
-    """Fornitore Intra-UE con P.IVA (DE) → TD18."""
-    result = FactumParseResult(
+    result2 = FactumParseResult(
         supplier_name="German GmbH",
         supplier_vat="DE123456789",
         supplier_country="DE",
     )
-    assert mapper.classify_self_invoice_type(result) == SelfInvoiceType.TD18
+    with pytest.raises(ValueError, match="Natura operazione sconosciuta"):
+        mapper.classify_self_invoice_type(result2)
 
-
-def test_classify_td18_intra_ue_france_with_vat(mapper: Mapper) -> None:
-    """Fornitore Intra-UE con P.IVA (FR) → TD18."""
-    result = FactumParseResult(
-        supplier_name="French SAS",
-        supplier_vat="FR12345678901",
-        supplier_country="FR",
-    )
-    assert mapper.classify_self_invoice_type(result) == SelfInvoiceType.TD18
-
-
-def test_classify_td19_intra_ue_without_vat(mapper: Mapper) -> None:
-    """Fornitore Intra-UE senza P.IVA (ES) → TD19."""
-    result = FactumParseResult(
-        supplier_name="Spanish Vendor",
+    # Anche fornitori noti (AWS, Stripe) senza natura → ValueError
+    result3 = FactumParseResult(
+        supplier_name="AWS Inc.",
         supplier_vat="",
-        supplier_country="ES",
+        supplier_country="US",
     )
-    assert mapper.classify_self_invoice_type(result) == SelfInvoiceType.TD19
-
-
-def test_classify_td19_intra_ue_netherlands_without_vat(mapper: Mapper) -> None:
-    """Fornitore Intra-UE senza P.IVA (NL) → TD19."""
-    result = FactumParseResult(
-        supplier_name="Dutch Vendor",
-        supplier_vat="",
-        supplier_country="NL",
-    )
-    assert mapper.classify_self_invoice_type(result) == SelfInvoiceType.TD19
+    with pytest.raises(ValueError, match="Natura operazione sconosciuta"):
+        mapper.classify_self_invoice_type(result3)
 
 
 # ── Self-invoice request builder tests ───────────────────────────────────────

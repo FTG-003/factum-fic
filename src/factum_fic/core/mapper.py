@@ -32,6 +32,8 @@ _DEFAULT_CATEGORIES: dict[str, str] = {
     "notion": "Abbonamenti software SaaS",
     "slack": "Abbonamenti software SaaS",
     "openai": "Abbonamenti software SaaS",
+    "stripe": "Abbonamenti software SaaS",
+    "vercel": "Abbonamenti software SaaS",
     "google": "Pubblicità e marketing",
     "meta": "Pubblicità e marketing",
     "namecheap": "Domini e registrazioni",
@@ -53,8 +55,8 @@ _EU_COUNTRIES: frozenset[str] = frozenset({
     "AT", "BE", "BG", "CY", "CZ", "DE", "DK", "EE", "ES", "FI",
     "FR", "GR", "HR", "HU", "IE", "IT", "LT", "LU", "LV", "MT",
     "NL", "PL", "PT", "RO", "SE", "SI", "SK",
-    # Codici estesi usati da SDI
-    "EL", "GB",
+    # Codice esteso SDI per Grecia
+    "EL",
 })
 
 
@@ -167,12 +169,11 @@ class Mapper:
         if vat and not vat.startswith("IT"):
             return DocumentType.SELF_INVOICE
 
-        # Fallback: se il nome del fornitore matcha vendor noti esteri
-        name = (result.supplier_name or "").lower()
-        if any(k in name for k in ("aws", "amazon", "github", "openai", "digitalocean", "hetzner", "openrouter")):
-            return DocumentType.SELF_INVOICE
-
-        return DocumentType.EXPENSE
+        # Nessuna informazione sufficiente per determinare la residenza
+        # del fornitore → segnala incertezza. Non possiamo decidere se
+        # sia una spesa diretta o un'autofattura: mancano sia il paese
+        # che la partita IVA.
+        return DocumentType.UNKNOWN
 
     # ── Classificazione SDI (TD17 / TD18 / TD19) ─────────────────────
 
@@ -180,32 +181,56 @@ class Mapper:
         self,
         result: FactumParseResult,
     ) -> SelfInvoiceType:
-        """Classifica il tipo di autofattura SDI in base alla nazionalità del fornitore.
+        """Classifica il tipo di autofattura SDI in base alla natura
+        dell'operazione.
+
+        Richiede SEMPRE ``operation_nature`` esplicita in ``FactumParseResult``.
+        Il nome del fornitore da solo NON è sufficiente per determinare
+        la natura fiscale (servizi vs beni).
+
+        Fonte primaria: Agenzia delle Entrate — Guida compilazione FE
+        ed esterometro v1.9 (5 marzo 2024), pagg. 11 (TD17), 13 (TD18),
+        15 (TD19).
 
         Regole:
-        - Extra-UE (paese non presente in _EU_COUNTRIES) → TD17
-        - Intra-UE con partita IVA → TD18
-        - Intra-UE senza partita IVA → TD19
+        - ``operation_nature == "service"`` → TD17 (servizi da fornitore estero)
+        - ``operation_nature == "goods_intra_eu"`` → TD18 (beni intracomunitari)
+        - ``operation_nature == "goods_art_17_c2"`` → TD19 (beni art. 17 c. 2)
+        - ``operation_nature == "unknown"`` o non fornita → ValueError (revisione)
 
         Args:
             result: Risultato del parsing Factum.
 
         Returns:
             SelfInvoiceType.TD17, .TD18 o .TD19.
+
+        Raises:
+            ValueError: Se la natura dell'operazione è sconosciuta.
         """
-        country = (result.supplier_country or "").strip().upper()
-        vat = (result.supplier_vat or "").strip()
+        nature = (result.operation_nature or "unknown").strip().lower()
 
-        # Extra-UE → TD17
-        if country not in _EU_COUNTRIES:
+        if nature == "service":
             return SelfInvoiceType.TD17
-
-        # Intra-UE con P.IVA → TD18
-        if vat:
+        if nature == "goods_intra_eu":
             return SelfInvoiceType.TD18
+        if nature == "goods_art_17_c2":
+            return SelfInvoiceType.TD19
 
-        # Intra-UE senza P.IVA → TD19
-        return SelfInvoiceType.TD19
+        # Natura sconosciuta → revisione manuale
+        # Il sistema non può distinguere TD17 (servizi) da TD18/TD19 (beni)
+        # senza conoscere la natura dell'operazione.
+        # La categoria contabile (da _DEFAULT_CATEGORIES) è separata dalla
+        # natura fiscale e non può determinare il codice SDI.
+        country = (result.supplier_country or "").strip().upper()
+        raise ValueError(
+            f"Natura operazione sconosciuta per '{result.supplier_name}' "
+            f"(paese={country}, vat={result.supplier_vat}). "
+            "Impossibile classificare l'autofattura SDI: servizi (TD17), "
+            "beni intra-UE (TD18) o beni art. 17 c. 2 (TD19). "
+            "Specificare operation_nature nel parsing o configurare "
+            "il fornitore come 'service', 'goods_intra_eu' o "
+            "'goods_art_17_c2'."
+        )
 
     # ── Categorizzazione ──────────────────────────────────────────────────
 

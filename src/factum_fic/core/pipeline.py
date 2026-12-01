@@ -24,6 +24,22 @@ import re
 from pathlib import Path
 from typing import Any
 
+import httpx
+
+# ── Timeout globale per fornitori ──────────────────────────────────────────────
+# Un singolo supplier lookup/creation non deve mai bloccarsi oltre 60s.
+# Questo protegge da: name resolution endpoint lento, DNS failure bloccante,
+# o deadlock nella coda FIC.
+_SUPPLIER_TIMEOUT = 60.0  # secondi (singola operazione)
+
+# ── Timeout globale per spesa ──────────────────────────────────────────────────
+_SPESA_TIMEOUT = 120.0  # secondi
+
+# ── Semaphore per concorrenza supplier ────────────────────────────────────────
+# Massimo 3 operazioni supplier concorrenti per prevenire sovraccarico API FIC.
+# La cache parziale riduce il rischio di race condition.
+_SUPPLIER_SEMAPHORE = asyncio.Semaphore(3)
+
 from factum_fic.config import Settings
 from factum_fic.core.archiver import archive_failed_file, archive_processed_file
 from factum_fic.core.extractor import extract_text
@@ -34,6 +50,7 @@ from factum_fic.core.mapper import Mapper
 from factum_fic.core.models import (
     CurrencyConversionError,
     DocumentStatus,
+    DocumentType,
     FactumAuthError,
     FactumInsufficientCreditsError,
     FactumNetworkError,
@@ -44,12 +61,22 @@ from factum_fic.core.models import (
     FileEvent,
     PipelineResult,
 )
+from factum_fic.core.supplier import (
+    SupplierLookupError,
+    SupplierResolutionError,
+    clear_supplier_cache,
+    create_supplier,
+    resolve_supplier,
+)
 from factum_fic.storage.queue import QueueStore
 
 logger = logging.getLogger(__name__)
 
 # ── Lock di concorrenza — evita doppia elaborazione dello stesso file ────────
 _pipeline_lock = asyncio.Lock()
+
+# ── Timeout totale per l'intera pipeline ─────────────────────────────────────
+_PIPELINE_TIMEOUT = 300.0  # 5 minuti per file
 
 # Estensioni supportate per l'upload allegati PDF/immagine
 _ATTACHMENT_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".tiff", ".tif", ".webp"}
@@ -399,29 +426,60 @@ def _enrich_from_payload(factum_resp: FactumResponse) -> None:
 
 async def _ensure_fic_supplier(
     fic: FICClient,
+    settings: Settings,
     supplier: Any,
     expense: Any,
 ) -> int | None:
-    """Cerca o crea un fornitore su FIC. Restituisce l'entity_id.
+    """Cerca o crea un fornitore su FIC usando il modulo supplier.
+
+    Usa ``resolve_supplier()`` + ``create_supplier()`` con normalizzazione,
+    cache e rilevamento ambiguità.
 
     Aggiorna ``supplier.name`` con il nome reale su FIC (utile per
     autofattura SDI che richiede entity.name nel payload).
+
+    Returns:
+        entity_id del fornitore su FIC.
+
+    Raises:
+        SupplierResolutionError: Fornitore ambiguo o dati insufficienti.
+        SupplierLookupError: API FIC non raggiungibile.
     """
-    existing = await fic.search_supplier(supplier.name, supplier.vat_number)
-    if existing:
-        entity_id = existing.get("id")
-        expense.entity_id = entity_id
+    resolution = await resolve_supplier(
+        fic=fic,
+        company_id=settings.fic_company_id,
+        supplier_name=supplier.name,
+        vat_number=supplier.vat_number,
+        country_iso=supplier.country_iso,
+        address=supplier.address,
+    )
+    if resolution.status in ("resolved",):
+        expense.entity_id = resolution.entity_id
         expense.entity = None
-        # Aggiorna supplier.name con il nome reale su FIC
-        fic_name = existing.get("name") or ""
+        fic_name = resolution.supplier_name
         if fic_name:
             supplier.name = fic_name
-        return entity_id
-    created = await fic.create_supplier(supplier)
-    entity_id = created.get("data", {}).get("id")
-    expense.entity_id = entity_id
-    expense.entity = None
-    return entity_id
+        return resolution.entity_id
+
+    # Non trovato: creazione
+    if resolution.status == "not_found":
+        creation = await create_supplier(
+            fic=fic,
+            company_id=settings.fic_company_id,
+            name=supplier.name,
+            vat_number=supplier.vat_number,
+            country_iso=supplier.country_iso,
+            address=supplier.address,
+        )
+        expense.entity_id = creation.entity_id
+        expense.entity = None
+        fic_name = creation.supplier_name
+        if fic_name:
+            supplier.name = fic_name
+        return creation.entity_id
+
+    # Ambiguo o dati insufficienti — solleva (sarà catturato dalla pipeline)
+    raise SupplierResolutionError(resolution.message or "Fornitore non risolvibile")
 
 
 async def _check_fic_exists(
@@ -451,8 +509,17 @@ async def _check_fic_exists(
             date=expense.date,
             invoice_number=expense.invoice_number,
         )
-    except Exception:
-        return None  # fallback silenzioso: procedi con creazione
+    except Exception as exc:
+        # Una ricerca fallita non equivale a un risultato assente.
+        # Se l'API non risponde, non possiamo garantire che il documento
+        # non esista già → stato non-terminale per riprovare.
+        logger.warning(
+            "Ricerca duplicati FIC fallita per %s: %s. Sospensione.",
+            expense.description, exc,
+        )
+        raise SupplierLookupError(
+            f"Ricerca duplicati FIC non disponibile: {exc}"
+        ) from exc
 
     if existing is not None:
         doc_id = existing.get("id")
@@ -580,6 +647,52 @@ async def process_file(
     """
     base_dir = Path(settings.base_storage_dir)
 
+    # ── Timeout globale — l'intera elaborazione non deve superare il limite ──
+    async def _run() -> PipelineResult:
+        return await _pipeline_body(
+            path, factum, fic, mapper, queue, settings, force, base_dir,
+        )
+
+    try:
+        return await asyncio.wait_for(_run(), timeout=_PIPELINE_TIMEOUT)
+    except asyncio.TimeoutError:
+        logger.error(
+            "Pipeline TIMEOUT per %s dopo %.0fs",
+            path.name, _PIPELINE_TIMEOUT,
+        )
+        # Marca come network_delay perchè potrebbe essere riprovato
+        try:
+            sha = _sha256_file(path)
+            queue.mark_network_delay(
+                sha,
+                f"Pipeline timeout dopo {_PIPELINE_TIMEOUT}s",
+                path=str(path),
+            )
+        except Exception:
+            pass
+        return PipelineResult(
+            file=FileEvent(
+                path=str(path),
+                sha256="",
+                filename=path.name,
+                size_bytes=path.stat().st_size,
+            ),
+            status=DocumentStatus.PENDING,
+            factum_status="timeout",
+            fic_status="pipeline_timeout",
+        )
+
+
+async def _pipeline_body(
+    path: Path,
+    factum: FactumClient,
+    fic: FICClient,
+    mapper: Mapper,
+    queue: QueueStore,
+    settings: Settings,
+    force: bool,
+    base_dir: Path,
+) -> PipelineResult:
     # ── Sezione critica: hash + dedup + lock atomico ───────────────────────
     async with _pipeline_lock:
         sha = _sha256_file(path)
@@ -822,6 +935,36 @@ async def process_file(
     # Mappatura
     result = factum_resp.result
     doc_type_detected = mapper.detect_document_type(result)
+
+    # Se il tipo documento è indeterminabile (né paese né VAT forniti),
+    # blocca e richiedi revisione manuale invece di defaultare a spesa.
+    if doc_type_detected == DocumentType.UNKNOWN:
+        logger.warning(
+            "Tipo documento indeterminato per %s: né partita IVA né paese "
+            "del fornitore disponibili. Revisione manuale richiesta.",
+            path.name,
+        )
+        err_msg = (
+            f"Impossibile determinare se '{result.supplier_name or '?'}' "
+            f"sia un fornitore estero (autofattura) o nazionale (spesa): "
+            f"né partita IVA né paese disponibili. "
+            f"Inserisci manualmente la partita IVA o il paese del fornitore "
+            f"e rielabora il documento."
+        )
+        queue.mark_failed(sha, err_msg)
+        try:
+            archive_failed_file(path, base_dir)
+        except Exception as exc2:
+            logger.warning("Fallito spostamento errore: %s", exc2)
+        return PipelineResult(
+            file=file_event,
+            status=DocumentStatus.FAILED,
+            factum_status="parsed",
+            fic_status="classification_unknown",
+            fic_error=err_msg,
+            document_type=DocumentType.UNKNOWN,
+        )
+
     supplier = mapper.build_supplier(result)
     expense = mapper.build_expense(result, supplier=supplier)
 
@@ -858,9 +1001,63 @@ async def process_file(
     if original_currency != "EUR" and original_amount:
         applied_rate = round(expense.amount_net / original_amount, 4)
 
-    # Cerca o crea fornitore su FIC
+    # Cerca o crea fornitore su FIC (con semaphore + timeout)
     try:
-        await _ensure_fic_supplier(fic, supplier, expense)
+        async with _SUPPLIER_SEMAPHORE:
+            await asyncio.wait_for(
+                _ensure_fic_supplier(fic, settings, supplier, expense),
+                timeout=_SUPPLIER_TIMEOUT,
+            )
+    except asyncio.TimeoutError:
+        logger.warning(
+            "Supplier risoluzione timeout per '%s' (limite %.0fs)",
+            supplier.name, _SUPPLIER_TIMEOUT,
+        )
+        queue.mark_network_delay(
+            sha, f"Supplier timeout dopo {_SUPPLIER_TIMEOUT}s",
+            path=str(path),
+        )
+        return PipelineResult(
+            file=file_event,
+            status=DocumentStatus.PENDING,
+            factum_status="parsed",
+            fic_status="supplier_timeout",
+            document_type=doc_type_detected,
+        )
+    except SupplierResolutionError as exc:
+        # Ambiguità, conflitto o dati insufficienti → richiede revisione manuale
+        logger.warning(
+            "Supplier risoluzione fallita per '%s': %s",
+            supplier.name, exc,
+        )
+        queue.mark_failed(sha, str(exc))
+        try:
+            archive_failed_file(path, base_dir)
+        except Exception as exc2:
+            logger.warning("Fallito spostamento errore: %s", exc2)
+        return PipelineResult(
+            file=file_event,
+            status=DocumentStatus.FAILED,
+            factum_status="parsed",
+            fic_status="supplier_ambiguous",
+            fic_error=str(exc),
+            document_type=doc_type_detected,
+        )
+    except SupplierLookupError as exc:
+        # Errore di connessione/API → stato non-terminale, riprova
+        logger.warning(
+            "Supplier lookup API error per '%s': %s. Riprovo al prossimo ciclo.",
+            supplier.name, exc,
+        )
+        queue.mark_network_delay(sha, str(exc), path=str(path))
+        return PipelineResult(
+            file=file_event,
+            status=DocumentStatus.PENDING,
+            factum_status="parsed",
+            fic_status="supplier_lookup_error",
+            fic_error=str(exc),
+            document_type=doc_type_detected,
+        )
     except Exception as exc:
         logger.exception("FIC supplier fallito per %s", path.name)
         pipeline_result = PipelineResult(
@@ -878,11 +1075,27 @@ async def process_file(
         return pipeline_result
 
     # Pre-verifica esistenza documento su FIC (opzionale)
-    existing_check = await _check_fic_exists(
-        fic, expense, sha, queue, path, settings,
-    )
-    if existing_check is not None:
-        return existing_check
+    try:
+        existing_check = await _check_fic_exists(
+            fic, expense, sha, queue, path, settings,
+        )
+        if existing_check is not None:
+            return existing_check
+    except SupplierLookupError as exc:
+        # Ricerca duplicati FIC non disponibile → non terminale, riprova
+        logger.warning(
+            "Ricerca duplicati FIC non disponibile per %s: %s. Sospensione.",
+            path.name, exc,
+        )
+        queue.mark_network_delay(sha, str(exc), path=str(path))
+        return PipelineResult(
+            file=file_event,
+            status=DocumentStatus.PENDING,
+            factum_status="parsed",
+            fic_status="search_document_error",
+            fic_error=str(exc),
+            document_type=doc_type_detected,
+        )
 
     # ── Creazione su FIC ──────────────────────────────────────────────────
     # Crea la spesa, poi eventualmente l'autofattura SDI
@@ -909,6 +1122,81 @@ async def process_file(
             "Spesa creata su FIC (id=%d): %s",
             expense_id, expense.description,
         )
+    except httpx.HTTPStatusError as exc:
+        status_code = exc.response.status_code
+        if status_code == 429:
+            # 429 rate limit dopo retry esauriti → PENDING, sicuramente non creata
+            fic_status = "network_delay"
+            logger.warning(
+                "FIC create_expense rate limit (HTTP 429) per %s — riprova",
+                path.name,
+            )
+        elif 500 <= status_code < 600:
+            # 5xx server error dopo retry esauriti → PENDING, esito incerto
+            # La spesa POTREBBE essere stata creata nonostante il 5xx.
+            # Il ciclo successivo riconcilia via search_document.
+            fic_status = "create_error"
+            logger.warning(
+                "FIC create_expense errore server (HTTP %d) per %s — "
+                "esito incerto, riconciliazione",
+                status_code, path.name,
+            )
+        elif 400 <= status_code < 500:
+            # 4xx client error (validation, auth, not found) → FAILED terminale
+            fic_status = "create_error"
+            logger.exception(
+                "FIC create_expense rifiutato (HTTP %d) per %s",
+                status_code, path.name,
+            )
+        else:
+            # Altri codici inattesi → FAILED terminale
+            fic_status = "create_error"
+            logger.exception(
+                "FIC create_expense codice inatteso (HTTP %d) per %s",
+                status_code, path.name,
+            )
+        pipeline_result = PipelineResult(
+            file=file_event,
+            status=DocumentStatus.PENDING
+                if status_code in (429,) or 500 <= status_code < 600
+                else DocumentStatus.FAILED,
+            factum_status="parsed",
+            fic_status=fic_status,
+            fic_error=str(exc),
+            document_type=doc_type_detected,
+        )
+        if fic_status == "network_delay":
+            # 429: mark network_delay per retry automatico
+            queue.mark_network_delay(
+                file_event.sha256, str(exc), path=str(path),
+            )
+        try:
+            archive_failed_file(path, base_dir)
+        except Exception as exc2:
+            logger.warning("Fallito spostamento errore: %s", exc2)
+        return pipeline_result
+    except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError) as exc:
+        # Errore di rete/timeout dopo retry esauriti → PENDING, esito incerto
+        logger.warning(
+            "FIC create_expense timeout/rete per %s — "
+            "esito incerto, riconciliazione", path.name,
+        )
+        queue.mark_network_delay(
+            file_event.sha256, str(exc), path=str(path),
+        )
+        pipeline_result = PipelineResult(
+            file=file_event,
+            status=DocumentStatus.PENDING,
+            factum_status="parsed",
+            fic_status="create_error",
+            fic_error=str(exc),
+            document_type=doc_type_detected,
+        )
+        try:
+            archive_failed_file(path, base_dir)
+        except Exception as exc2:
+            logger.warning("Fallito spostamento errore: %s", exc2)
+        return pipeline_result
     except Exception as exc:
         logger.exception("FIC create_expense fallito per %s", path.name)
         pipeline_result = PipelineResult(
@@ -926,7 +1214,17 @@ async def process_file(
         return pipeline_result
 
     # ── Autofattura SDI (reverse charge / acquisto estero) ────────────────
-    if (
+    # Se l'XML SDI importato contiene già un'autofattura (TD16/TD17/TD18/TD19
+    # nel TipoDocumento originale), salta la generazione: il documento è già
+    # un'autofattura SDI, non serve generarne un'altra.
+    if (result.operation_nature or "unknown") == "already_self_invoice":
+        logger.info(
+            "⏭️ XML SDI già autofattura (TipoDocumento=%s): salto generazione "
+            "per spesa %d",
+            result.raw.get("sdi_tipo_documento", "?"),
+            expense_id,
+        )
+    elif (
         expense.is_autofattura
         and settings.fic_generate_self_invoice
         and expense_id is not None
@@ -954,6 +1252,36 @@ async def process_file(
             logger.info(
                 "✅ Autofattura SDI %s generata per spesa %d: id=%d",
                 si_type.value, expense_id, fic_self_invoice_id,
+            )
+        except ValueError as exc:
+            # ── NATURA OPERAZIONE SCONOSCIUTA ───────────────────────────
+            # Il sistema non può classificare TD17/18/19 senza conoscere
+            # se l'operazione è beni o servizi. Il file va in da_verificare
+            # per revisione manuale.
+            logger.error(
+                "⚠️ Classificazione SDI impossibile (spesa %d): %s",
+                expense_id, exc,
+            )
+            queue.mark_self_invoice_pending(
+                sha,
+                expense_id,
+                error_message=f"Classificazione SDI impossibile: {exc}",
+                path=str(path),
+            )
+            # Sposta in da_verificare (non archiviate) perché richiede
+            # intervento umano prima di generare l'autofattura.
+            try:
+                archive_failed_file(path, base_dir)
+            except Exception as exc2:
+                logger.warning("Fallito spostamento in da_verificare: %s", exc2)
+            return PipelineResult(
+                file=file_event,
+                status=DocumentStatus.PARTIAL,
+                factum_status="done",
+                fic_status="self_invoice_pending",
+                fic_id=expense_id,
+                fic_self_invoice_id=None,
+                document_type=doc_type_detected,
             )
         except Exception as exc:
             # ── RECUPERO PARZIALE: spesa OK, autofattura KO ──────────────

@@ -153,25 +153,65 @@ factum-fic watch ~/Downloads
 
 La corretta gestione del reverse charge è fondamentale per la contabilità IVA.
 
-### Logica di rilevamento
+**Fonte primaria:** Agenzia delle Entrate — Guida compilazione FE ed
+esterometro v1.9 (5 marzo 2024), pagg. 11 (TD17), 13 (TD18), 15 (TD19).
 
-| Scenario | Paese | IVA | Natura SDI | Reverse charge | Tipo SDI |
-|---|---|---|---|---|---|
-| Fornitore IT, forfettario | IT | 0,00 | **N2.2** | ❌ No | — |
-| Fornitore IT, esente art.10 | IT | 0,00 | **N4** | ❌ No | — |
-| Fornitore IT, inversione contabile | IT | 0,00 | **N6.x** | ✅ Sì | TD16 |
-| Fornitore DE con P.IVA, IVA≠0 | DE | 3,45 | assente | ❌ No | Spesa diretta |
-| Fornitore DE con P.IVA, IVA=0 | DE | 0,00 | assente | ✅ Sì | **TD18** |
-| Fornitore DE senza P.IVA, IVA=0 | DE | 0,00 | assente | ✅ Sì | **TD19** |
-| Fornitore USA, IVA zero | US | 0,00 | assente | ✅ Sì | TD17 |
+### Quando si applica il reverse charge
+
+Il reverse charge si applica agli acquisti da fornitore non residente
+(privo di stabile organizzazione in Italia) ai sensi dell'art. 17 c. 2
+del DPR 633/1972. La **natura dell'operazione** (beni vs servizi)
+determina la classificazione SDI, NON la presenza/assenza di P.IVA.
 
 ### Tipi di autofattura SDI
 
-| Codice | Descrizione | Quando si usa |
+| Codice | Natura operazione | Riferimento normativo |
 |---|---|---|
-| **TD17** | Autofattura per acquisto servizi extra-UE | Fornitore extra-UE (es. USA, UK, Svizzera) |
-| **TD18** | Autofattura per acquisto intra-UE con P.IVA | Fornitore UE con partita IVA valida |
-| **TD19** | Autofattura per acquisto intra-UE senza P.IVA | Fornitore UE senza partita IVA valida |
+| **TD17** | **Servizi** da fornitore non residente (intra-UE ed extra-UE) | Art. 17 c. 2 DPR 633/72 |
+| **TD18** | **Beni** intracomunitari (acquisto da cedente UE) | Art. 46 DL 331/1993 |
+| **TD19** | **Beni** art. 17 c. 2 (già presenti in Italia, da fornitore non residente UE o extra-UE) | Art. 17 c. 2 DPR 633/72 |
+
+### Esempi pratici per SaaS/hosting/cloud
+
+| Fornitore | Paese | P.IVA | Natura | TD Corretto |
+|---|---|---|---|---|
+| Hetzner Online GmbH | DE | DE812542575 | Servizi hosting | **TD17** |
+| Stripe Payments Europe Ltd | IE | IE3542915EH | Servizi pagamenti | **TD17** |
+| AWS Inc. | US | — | Servizi cloud | **TD17** |
+| DigitalOcean Inc. | US | — | Servizi cloud | **TD17** |
+| OpenAI | US | — | Servizi SaaS | **TD17** |
+| Vercel Inc. | NL | — | Servizi SaaS | **TD17** |
+
+> **Importante:** TD18 NON è per servizi intra-UE con P.IVA. TD18 è
+> SOLO per acquisti intracomunitari di **beni materiali**.
+> TD19 NON è per servizi intra-UE senza P.IVA. TD19 è per **beni**
+> già presenti in Italia (art. 17 c. 2).
+
+### Come Factum-FIC determina la natura
+
+Factum-FIC usa tre strategie in ordine di priorità:
+
+1. **operation_nature esplicita**: se il parsing restituisce
+   ``operation_nature: service|goods_intra_eu|goods_art_17_c2``,
+   viene usata direttamente.
+2. **Euristica per fornitori noti**: se il nome del fornitore
+   matcha una categoria di servizi nota (SaaS, hosting, cloud),
+   viene assunto ``service`` → TD17.
+3. **Revisione manuale**: se la natura è sconosciuta e il fornitore
+   non è in categorie note, il file viene sospeso in ``da_verificare/``
+   perché il sistema non può distinguere TD17 (servizi) da TD18/TD19 (beni).
+
+### Rilevamento spesa vs autofattura
+
+| Scenario | Paese | IVA | Reverse charge | Documento |
+|---|---|---|---|---|
+| Fornitore IT, forfettario | IT | 0,00 | ❌ No | Spesa diretta |
+| Fornitore IT, esente art.10 | IT | 0,00 | ❌ No | Spesa diretta |
+| Fornitore IT, inversione contabile | IT | 0,00 | ✅ Sì | Autofattura TD16 |
+| Fornitore DE con P.IVA, IVA≠0 | DE | 3,45 | ❌ No | Spesa diretta (compilativa) |
+| Fornitore DE con P.IVA, IVA=0, servizi | DE | 0,00 | ✅ Sì | Autofattura **TD17** |
+| Fornitore NL senza P.IVA, servizi | NL | 0,00 | ✅ Sì | Autofattura **TD17** |
+| Fornitore USA, servizi cloud | US | 0,00 | ✅ Sì | Autofattura **TD17** |
 
 ### Codici Natura (FatturaPA)
 
