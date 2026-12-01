@@ -161,6 +161,23 @@ def parse_sdi_xml(xml_bytes: bytes) -> FactumParseResult:
     is_foreign_supplier = cedente_country != "IT"
     is_reverse_charge = has_n6 or (is_foreign_supplier and vat_amount == 0.0)
 
+    # Mappa il primo codice Natura N6.x in operation_nature per la
+    # classificazione SDI (TD17/TD18/TD19).
+    # Natura N6.1 → servizi da non residente (TD17)
+    # Natura N6.2 → beni intracomunitari (TD18)
+    # Natura N6.3 → beni art. 17 c. 2 (TD19)
+    # Altri N6.x o nessun N6 → unknown (revisione manuale)
+    operation_nature = "unknown"
+    for nat in nature_list:
+        if nat == "N6.1":
+            operation_nature = "service"
+        elif nat == "N6.2":
+            operation_nature = "goods_intra_eu"
+        elif nat == "N6.3":
+            operation_nature = "goods_art_17_c2"
+        if operation_nature != "unknown":
+            break
+
     logger.info(
         "SDI XML parsed: %s — P.IVA %s — n. %s del %s — "
         "netto %.2f / IVA %.2f / totale %.2f %s — "
@@ -187,6 +204,7 @@ def parse_sdi_xml(xml_bytes: bytes) -> FactumParseResult:
         supplier_address=supplier_address,
         invoice_date=invoice_date,
         invoice_number=invoice_number,
+        operation_nature=operation_nature,
         raw={
             "amount_net": subtotal,
             "amount_vat": vat_amount,

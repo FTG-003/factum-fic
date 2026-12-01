@@ -36,6 +36,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - TD17 payload: exact amounts in `items_list` and `received_documents`.
 - Company info payload: correct header propagation in `verify` command.
 
+## [0.1.2] — 2026-12-02
+
+### Changed
+
+- **CORRETTO (breaking fiscale):** `classify_self_invoice_type()` ora RIFIUTA la
+  classificazione basata sul nome del fornitore. Richiede SEMPRE
+  `operation_nature` esplicita nel `FactumParseResult`. (CR-004)
+  *Prima: euristica su nome fornitore (es. "AWS", "Stripe" → TD17 auto).
+  Dopo: `operation_nature` deve essere "service", "goods_intra_eu" o
+  "goods_art_17_c2". Valore "unknown" → ValueError (revisione manuale).*
+- **Ottimizzazione cache supplier:** la cache nome conservativo NON associa
+  se il VAT richiesto diverge da quello in cache — serve verifica API.
+- **SDI XML parser:** estrae `operation_nature` dal codice Natura N6.x:
+  N6.1 → service (TD17), N6.2 → goods_intra_eu (TD18), N6.3 → goods_art_17_c2 (TD19).
+
+### Fixed
+
+- **Regression test CR-003:** 20 test riscritti per verificare comportamento
+  reale (non mock), inclusi test negativi che dimostrano fallimento senza
+  protezione.
+- **Watcher:** `on_moved` handler aggiunto, `_process()` implementato,
+  test riscritti con polling sincrono (threading.Lock).
+- **Brexit corretto:** "GB" rimosso da `_EU_COUNTRIES`.
+
 ## [0.1.1] — 2026-12-01
 
 ### Added

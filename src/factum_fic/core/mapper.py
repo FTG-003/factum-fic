@@ -55,8 +55,8 @@ _EU_COUNTRIES: frozenset[str] = frozenset({
     "AT", "BE", "BG", "CY", "CZ", "DE", "DK", "EE", "ES", "FI",
     "FR", "GR", "HR", "HU", "IE", "IT", "LT", "LU", "LV", "MT",
     "NL", "PL", "PT", "RO", "SE", "SI", "SK",
-    # Codici estesi usati da SDI
-    "EL", "GB",
+    # Codice esteso SDI per Grecia
+    "EL",
 })
 
 
@@ -183,24 +183,21 @@ class Mapper:
         result: FactumParseResult,
     ) -> SelfInvoiceType:
         """Classifica il tipo di autofattura SDI in base alla natura
-        dell'operazione e alla residenza del fornitore.
+        dell'operazione.
+
+        Richiede SEMPRE ``operation_nature`` esplicita in ``FactumParseResult``.
+        Il nome del fornitore da solo NON è sufficiente per determinare
+        la natura fiscale (servizi vs beni).
 
         Fonte primaria: Agenzia delle Entrate — Guida compilazione FE
         ed esterometro v1.9 (5 marzo 2024), pagg. 11 (TD17), 13 (TD18),
         15 (TD19).
 
         Regole:
-        - ``operation_nature`` esplicita in ``FactumParseResult``:
-            - "service" → TD17 (servizi da fornitore estero)
-            - "goods_intra_eu" → TD18 (beni intracomunitari)
-            - "goods_art_17_c2" → TD19 (beni art. 17 c. 2)
-        - Se ``operation_nature`` è "unknown" (default):
-            - Se il fornitore matcha una categoria nota di servizi (SaaS,
-              hosting, cloud) → TD17 per euristica (servizio).
-            - Altrimenti → solleva ``ValueError``: la classificazione
-              richiede revisione manuale perché il sistema non può
-              distinguere TD17 (servizi) da TD18/TD19 (beni) senza
-              conoscere la natura dell'operazione.
+        - ``operation_nature == "service"`` → TD17 (servizi da fornitore estero)
+        - ``operation_nature == "goods_intra_eu"`` → TD18 (beni intracomunitari)
+        - ``operation_nature == "goods_art_17_c2"`` → TD19 (beni art. 17 c. 2)
+        - ``operation_nature == "unknown"`` o non fornita → ValueError (revisione)
 
         Args:
             result: Risultato del parsing Factum.
@@ -209,12 +206,10 @@ class Mapper:
             SelfInvoiceType.TD17, .TD18 o .TD19.
 
         Raises:
-            ValueError: Se la natura dell'operazione è sconosciuta e
-                        nessuna euristica può determinarla.
+            ValueError: Se la natura dell'operazione è sconosciuta.
         """
         nature = (result.operation_nature or "unknown").strip().lower()
 
-        # ── 1. Natura esplicita ────────────────────────────────────────
         if nature == "service":
             return SelfInvoiceType.TD17
         if nature == "goods_intra_eu":
@@ -222,15 +217,11 @@ class Mapper:
         if nature == "goods_art_17_c2":
             return SelfInvoiceType.TD19
 
-        # ── 2. Euristica per fornitori di servizi noti ─────────────────
-        name = (result.supplier_name or "").lower()
-        for pattern in _DEFAULT_CATEGORIES:
-            if pattern in name:
-                return SelfInvoiceType.TD17
-
-        # ── 3. Natura sconosciuta → revisione manuale ──────────────────
-        # Non possiamo distinguere TD17 (servizi) da TD18/TD19 (beni)
+        # Natura sconosciuta → revisione manuale
+        # Il sistema non può distinguere TD17 (servizi) da TD18/TD19 (beni)
         # senza conoscere la natura dell'operazione.
+        # La categoria contabile (da _DEFAULT_CATEGORIES) è separata dalla
+        # natura fiscale e non può determinare il codice SDI.
         country = (result.supplier_country or "").strip().upper()
         raise ValueError(
             f"Natura operazione sconosciuta per '{result.supplier_name}' "

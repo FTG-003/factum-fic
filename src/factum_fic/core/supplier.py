@@ -378,7 +378,11 @@ async def resolve_supplier(
             )
 
     # 1b. Cache per nome CONSERVATIVO (auto-associazione sicura)
-    if name_cons:
+    # NOTA: se è stato fornito un VAT e il lookup cache VAT non ha trovato
+    # nulla (passo 1a), il nome conservativo NON deve associare a un
+    # fornitore con VAT diverso. Il VAT ha priorità assoluta: se il VAT
+    # della richiesta non matcha il VAT in cache, serve verifica API.
+    if name_cons and not vat_norm:
         cached_list = _SUPPLIER_CACHE.search_by_normalized_name(company_id, name_cons)
         if len(cached_list) == 1:
             cached = cached_list[0]
@@ -401,21 +405,64 @@ async def resolve_supplier(
                 f"fornitori in cache. Revisione manuale richiesta.",
                 candidates=cached_list,
             )
+    elif name_cons and vat_norm:
+        # VAT è stato fornito ma non trovato in cache (passo 1a).
+        # Il nome conservativo potrebbe matchare un fornitore in cache,
+        # ma se quel fornitore ha un VAT diverso da quello richiesto,
+        # non possiamo auto-associare — serve verifica API.
+        cached_list = _SUPPLIER_CACHE.search_by_normalized_name(company_id, name_cons)
+        if len(cached_list) == 1:
+            cached = cached_list[0]
+            cached_vat = vat_normalized(cached.get("vat_number"))
+            if cached_vat and cached_vat != vat_norm:
+                # VAT in cache diverso da richiesto → non fidarti del solo nome
+                logger.debug(
+                    "Cache conservative HIT ma VAT diverge: "
+                    "cache=%s vs richiesto=%s. Procedo con API.",
+                    cached_vat, vat_norm,
+                )
+            else:
+                # Nessun VAT in cache (vuoto) → l'associazione per nome è sicura
+                logger.debug(
+                    "Cache HIT (conservative, no VAT): %s → id=%s",
+                    name_cons, cached.get("id"),
+                )
+                fic_name = (cached.get("name") or "").strip()
+                return SupplierResolution(
+                    entity_id=cached["id"],
+                    supplier_name=fic_name or raw_name,
+                    status="resolved",
+                )
+        if len(cached_list) > 1:
+            logger.warning(
+                "Cache AMBIGUOUS (conservative): %s → %d candidati",
+                name_cons, len(cached_list),
+            )
+            raise SupplierResolutionError(
+                f"Fornitore ambiguo: '{raw_name}' corrisponde a {len(cached_list)} "
+                f"fornitori in cache. Revisione manuale richiesta.",
+                candidates=cached_list,
+            )
 
     # 1c. Cache per nome ESPLORATIVO (solo candidatura, non auto-associazione)
     if name_expl and (not name_cons or name_expl != name_cons):
         cached_expl_list = _SUPPLIER_CACHE.search_by_explorative_name(company_id, name_expl)
         if len(cached_expl_list) >= 1:
             # Trovati candidati via esplorativo: verifica se uno matcha conservativamente
+            # E, se VAT è fornito, che il VAT coincida.
             matched = []
             for c in cached_expl_list:
                 c_name = (c.get("name") or "").strip()
                 c_name_cons = normalize_conservative(c_name)
-                c_name_expl = normalize_explorative(c_name)
                 if name_cons and c_name_cons == name_cons:
+                    # Verifica compatibilità VAT
+                    if vat_norm:
+                        c_vat = vat_normalized(c.get("vat_number"))
+                        if c_vat and c_vat != vat_norm:
+                            # VAT diverge: non fidarti del solo nome
+                            continue
                     matched.append(c)
             if len(matched) == 1:
-                # Il conservative matcha su uno dei candidati esplorativi → risolto
                 m = matched[0]
                 logger.debug(
                     "Cache HIT (explorative→conservative): %s → id=%s",
@@ -427,9 +474,17 @@ async def resolve_supplier(
                     supplier_name=fic_name or raw_name,
                     status="resolved",
                 )
-            if len(cached_expl_list) == 1:
-                # Un solo candidato ma conservative non matcha → ambiguità
-                # (es. "Acme Inc" in cache, input "Acme LLC")
+            if vat_norm:
+                # VAT è stato fornito ma nessun candidato ha VAT corrispondente.
+                # Non sollevare ambiguità — lascia che l'API lookup (passo 2)
+                # verifichi se il VAT esiste su FIC.
+                logger.debug(
+                    "Cache explorative: %d candidati ma nessun VAT matcha %s. "
+                    "Procedo con API lookup.",
+                    len(cached_expl_list), vat_norm,
+                )
+            elif len(cached_expl_list) == 1:
+                # Un solo candidato, no VAT, conservative non matcha → ambiguità
                 logger.warning(
                     "Cache EXPLORATIVE ONLY: '%s' matcha solo esplorativamente "
                     "'%s' (conservative non matcha). Richiesta revisione.",
@@ -441,18 +496,19 @@ async def resolve_supplier(
                     f"rimozione suffissi societari. Revisione manuale richiesta.",
                     candidates=cached_expl_list,
                 )
-            # Multipli candidati esplorativi → ambiguità
-            logger.warning(
-                "Cache AMBIGUOUS (explorative): %s → %d candidati: %s",
-                name_expl, len(cached_expl_list),
-                [f"id={c.get('id')} name={c.get('name')}" for c in cached_expl_list],
-            )
-            raise SupplierResolutionError(
-                f"Fornitore ambiguo: '{raw_name}' corrisponde a "
-                f"{len(cached_expl_list)} fornitori in cache "
-                f"(dopo normalizzazione suffissi). Revisione manuale richiesta.",
-                candidates=cached_expl_list,
-            )
+            else:
+                # Multipli candidati esplorativi senza VAT → ambiguità
+                logger.warning(
+                    "Cache AMBIGUOUS (explorative): %s → %d candidati: %s",
+                    name_expl, len(cached_expl_list),
+                    [f"id={c.get('id')} name={c.get('name')}" for c in cached_expl_list],
+                )
+                raise SupplierResolutionError(
+                    f"Fornitore ambiguo: '{raw_name}' corrisponde a "
+                    f"{len(cached_expl_list)} fornitori in cache "
+                    f"(dopo normalizzazione suffissi). Revisione manuale richiesta.",
+                    candidates=cached_expl_list,
+                )
 
     # ── Passo 2: lookup per VAT number su FIC ────────────────────────────
     if vat_norm:

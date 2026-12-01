@@ -110,6 +110,7 @@ def _mock_factum_transport() -> httpx.MockTransport:
                             "supplier_address": "101 Avenue of the Americas, New York, NY 10013, USA",
                             "invoice_date": "2026-08-01",
                             "invoice_number": "INV-2026-08101",
+                            "operation_nature": "service",
                             "items": [
                                 {"description": "Droplet Basic Plan", "amount": 12.00},
                                 {"description": "Droplet Basic Plan", "amount": 12.00},

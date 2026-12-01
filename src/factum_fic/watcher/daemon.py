@@ -30,10 +30,8 @@ class FactumFICHandler(FileSystemEventHandler):
     def __init__(self, callback) -> None:  # noqa: ANN001
         self._callback = callback
 
-    def on_created(self, event) -> None:  # noqa: ANN001
-        if event.is_directory:
-            return
-        path = Path(event.src_path)
+    def _process(self, path: Path) -> None:
+        """Elabora un file se soddisfa i criteri."""
         # Ignora file nascosti e temporanei
         if path.name.startswith("."):
             return
@@ -47,6 +45,19 @@ class FactumFICHandler(FileSystemEventHandler):
             return
         logger.info("Nuovo file rilevato: %s", path.name)
         self._callback(path)
+
+    def on_created(self, event) -> None:  # noqa: ANN001
+        if event.is_directory:
+            return
+        self._process(Path(event.src_path))
+
+    def on_moved(self, event) -> None:  # noqa: ANN001
+        """Cattura file spostati/rinominati nella cartella."""
+        if event.is_directory:
+            return
+        dest = getattr(event, "dest_path", None)
+        if dest:
+            self._process(Path(dest))
 
 
 class WatcherDaemon:

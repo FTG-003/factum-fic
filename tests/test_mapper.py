@@ -209,15 +209,16 @@ async def test_convert_currency_api_failure() -> None:
 
 
 def test_classify_td17_service_known(mapper: Mapper) -> None:
-    """Servizio da fornitore noto (AWS/OpenAI/DigitalOcean) → TD17.
+    """Servizio da fornitore noto con operation_nature='service' → TD17.
 
-    Per i fornitori di servizi noti, la classificazione è automatica
-    anche senza operation_nature esplicita.
+    Dal CR-004: il nome del fornitore da solo NON basta per la
+    classificazione fiscale. Serve SEMPRE operation_nature esplicita.
     """
     result = FactumParseResult(
         supplier_name="AWS Inc.",
         supplier_vat="",
         supplier_country="US",
+        operation_nature="service",
     )
     assert mapper.classify_self_invoice_type(result) == SelfInvoiceType.TD17
 
@@ -225,6 +226,7 @@ def test_classify_td17_service_known(mapper: Mapper) -> None:
         supplier_name="Hetzner Online GmbH",
         supplier_vat="DE812542575",
         supplier_country="DE",
+        operation_nature="service",
     )
     assert mapper.classify_self_invoice_type(result2) == SelfInvoiceType.TD17
 
@@ -232,6 +234,7 @@ def test_classify_td17_service_known(mapper: Mapper) -> None:
         supplier_name="Stripe Payments Europe Ltd",
         supplier_vat="IE3542915EH",
         supplier_country="IE",
+        operation_nature="service",
     )
     assert mapper.classify_self_invoice_type(result3) == SelfInvoiceType.TD17
 
@@ -292,10 +295,10 @@ def test_classify_td19_goods_art_17_c2_ue(mapper: Mapper) -> None:
 
 
 def test_classify_unknown_nature_raises(mapper: Mapper) -> None:
-    """Natura sconosciuta e fornitore non in categorie note → ValueError.
+    """Natura sconosciuta → ValueError (anche per fornitori noti).
 
-    Il sistema non può distinguere TD17 (servizi) da TD18/TD19 (beni)
-    senza conoscere la natura dell'operazione.
+    Dal CR-004: il nome del fornitore da solo NON basta. Serve SEMPRE
+    operation_nature esplicita per la classificazione fiscale.
     """
     result = FactumParseResult(
         supplier_name="Swiss Vendor AG",
@@ -312,6 +315,15 @@ def test_classify_unknown_nature_raises(mapper: Mapper) -> None:
     )
     with pytest.raises(ValueError, match="Natura operazione sconosciuta"):
         mapper.classify_self_invoice_type(result2)
+
+    # Anche fornitori noti (AWS, Stripe) senza natura → ValueError
+    result3 = FactumParseResult(
+        supplier_name="AWS Inc.",
+        supplier_vat="",
+        supplier_country="US",
+    )
+    with pytest.raises(ValueError, match="Natura operazione sconosciuta"):
+        mapper.classify_self_invoice_type(result3)
 
 
 # ── Self-invoice request builder tests ───────────────────────────────────────

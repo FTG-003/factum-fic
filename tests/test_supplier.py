@@ -628,10 +628,11 @@ class TestSaaSClassification:
     """Verifica che la classificazione SDI sia corretta per SaaS UE ed extra-UE."""
 
     def test_saas_noti_tutti_td17(self) -> None:
-        """Tutti i SaaS noti (servizi) → TD17, mai TD18/TD19.
+        """Tutti i SaaS noti (servizi) con operation_nature='service' → TD17.
 
+        Dal CR-004: il nome del fornitore da solo NON basta per
+        la classificazione fiscale. Serve SEMPRE operation_nature.
         TD18 è per BENI intracomunitari, TD19 per BENI art. 17 c.2.
-        I servizi da non residenti (SaaS, hosting, pagamenti) sono TD17.
         """
         from factum_fic.core.mapper import Mapper
         from factum_fic.core.models import FactumParseResult
@@ -650,12 +651,35 @@ class TestSaaSClassification:
                 supplier_name=name,
                 supplier_vat=vat,
                 supplier_country=country,
+                operation_nature="service",
             )
             assert m.classify_self_invoice_type(r).value == "TD17", (
                 f"{name} ({country}) dovrebbe essere TD17, "
                 f"ottenuto {m.classify_self_invoice_type(r).value}"
             )
             assert m.detect_document_type(r) == "self_invoice"
+
+    def test_saas_senza_natura_raise(self) -> None:
+        """SaaS senza operation_nature → ValueError (revisione manuale).
+
+        Il nome del fornitore da solo non è sufficiente.
+        """
+        from factum_fic.core.mapper import Mapper
+        from factum_fic.core.models import FactumParseResult
+
+        m = Mapper()
+        cases = [
+            ("Amazon Web Services Inc.", "", "US"),
+            ("Stripe Payments Europe Ltd", "IE3542915EH", "IE"),
+        ]
+        for name, vat, country in cases:
+            r = FactumParseResult(
+                supplier_name=name,
+                supplier_vat=vat,
+                supplier_country=country,
+            )
+            with pytest.raises(ValueError, match="sconosciuta"):
+                m.classify_self_invoice_type(r)
 
     def test_fornitore_italiano(self) -> None:
         """Fornitore italiano → EXPENSE, non autofattura."""
