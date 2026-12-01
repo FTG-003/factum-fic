@@ -33,6 +33,7 @@ _DEFAULT_CATEGORIES: dict[str, str] = {
     "slack": "Abbonamenti software SaaS",
     "openai": "Abbonamenti software SaaS",
     "stripe": "Abbonamenti software SaaS",
+    "vercel": "Abbonamenti software SaaS",
     "google": "Pubblicità e marketing",
     "meta": "Pubblicità e marketing",
     "namecheap": "Domini e registrazioni",

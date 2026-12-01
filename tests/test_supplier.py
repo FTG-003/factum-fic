@@ -627,41 +627,35 @@ class TestResolveSupplier:
 class TestSaaSClassification:
     """Verifica che la classificazione SDI sia corretta per SaaS UE ed extra-UE."""
 
-    def test_saas_ue_con_vat(self) -> None:
-        """SaaS con sede UE e VAT (Stripe IE, Hetzner DE) → TD18."""
+    def test_saas_noti_tutti_td17(self) -> None:
+        """Tutti i SaaS noti (servizi) → TD17, mai TD18/TD19.
+
+        TD18 è per BENI intracomunitari, TD19 per BENI art. 17 c.2.
+        I servizi da non residenti (SaaS, hosting, pagamenti) sono TD17.
+        """
         from factum_fic.core.mapper import Mapper
         from factum_fic.core.models import FactumParseResult
 
         m = Mapper()
-        r = FactumParseResult(supplier_name="Stripe Payments Europe Ltd",
-                              supplier_vat="IE3542915EH", supplier_country="IE")
-        assert m.classify_self_invoice_type(r).value == "TD18"
-        assert m.detect_document_type(r) == "self_invoice"
-
-        r2 = FactumParseResult(supplier_name="Hetzner Online GmbH",
-                               supplier_vat="DE812542575", supplier_country="DE")
-        assert m.classify_self_invoice_type(r2).value == "TD18"
-
-    def test_saas_extra_ue_senza_vat(self) -> None:
-        """SaaS extra-UE senza VAT (AWS US, OpenAI) → TD17."""
-        from factum_fic.core.mapper import Mapper
-        from factum_fic.core.models import FactumParseResult
-
-        m = Mapper()
-        r = FactumParseResult(supplier_name="Amazon Web Services Inc.",
-                              supplier_vat="", supplier_country="US")
-        assert m.classify_self_invoice_type(r).value == "TD17"
-        assert m.detect_document_type(r) == "self_invoice"
-
-    def test_saas_ue_senza_vat(self) -> None:
-        """SaaS UE senza VAT (Vercel NL) → TD19."""
-        from factum_fic.core.mapper import Mapper
-        from factum_fic.core.models import FactumParseResult
-
-        m = Mapper()
-        r = FactumParseResult(supplier_name="Vercel Inc.",
-                              supplier_vat="", supplier_country="NL")
-        assert m.classify_self_invoice_type(r).value == "TD19"
+        cases = [
+            ("Amazon Web Services Inc.", "", "US"),
+            ("DigitalOcean Inc.", "", "US"),
+            ("Hetzner Online GmbH", "DE812542575", "DE"),
+            ("OpenAI, LLC", "", "US"),
+            ("Stripe Payments Europe Ltd", "IE3542915EH", "IE"),
+            ("Vercel Inc.", "", "NL"),
+        ]
+        for name, vat, country in cases:
+            r = FactumParseResult(
+                supplier_name=name,
+                supplier_vat=vat,
+                supplier_country=country,
+            )
+            assert m.classify_self_invoice_type(r).value == "TD17", (
+                f"{name} ({country}) dovrebbe essere TD17, "
+                f"ottenuto {m.classify_self_invoice_type(r).value}"
+            )
+            assert m.detect_document_type(r) == "self_invoice"
 
     def test_fornitore_italiano(self) -> None:
         """Fornitore italiano → EXPENSE, non autofattura."""

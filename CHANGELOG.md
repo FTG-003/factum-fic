@@ -36,6 +36,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - TD17 payload: exact amounts in `items_list` and `received_documents`.
 - Company info payload: correct header propagation in `verify` command.
 
+## [0.1.1] — 2026-12-01
+
+### Added
+
+- **Una tantum:** riconoscimento `vercel` tra i fornitori SaaS noti (CR-002, P0).
+- **Una tantum:** riconciliazione supplier dopo timeout — il retry cerca via VAT/nome
+  prima di ripetere il POST (CR-003).
+- **SupplierCache** con doppia indicizzazione: conservativa (auto-associazione)
+  ed esplorativa (espansione ricerca) — CR-002 P1.
+- **Timeout globali pipeline:** 5 min per file, 60s per supplier, 120s per spesa,
+  semaforo max 3 supplier concorrenti — CR-002 P1/P2.
+- **Regression test CR-003:** 11 test su timeout/riconciliazione/cache/classificazione.
+
+### Changed
+
+- **CORRETTO (breaking):** Classificazione SDI allineata a Guida Agenzia Entrate v1.9
+  (5 marzo 2024). TD17 = servizi da non residente (anche intra-UE).
+  TD18 = beni intracomunitari. TD19 = beni art. 17 c.2. (CR-002 P0).
+  *Prima: TD18 per servizi UE con VAT, TD19 per servizi UE senza VAT — entrambi errati.*
+- **CORRETTO (breaking):** Normalizzazione fornitori a due livelli:
+  `normalize_conservative` (auto-associazione, preserva suffissi) e
+  `normalize_explorative` (ricerca candidati, rimuove suffissi).
+  *Prima: `normalize_name` rimuoveva anche Inc./LLC/GmbH, causando falsi match.*
+- **Miglioramento:** SupplierCache ora indicizza per nome conservativo ed esplorativo
+  separatamente; la cache esplorativa non autorizza auto-associazione.
+
+### Fixed
+
+- **CRITICO (fiscale):** Hetzner DE, Stripe IE, Vercel NL erano classificati TD18/TD19
+  (beni) invece di TD17 (servizi). Chi ha generato autofatture con v0.1.0/0.2.0
+  DEVE verificare e, se necessario, annullarle e rigenerarle.
+- **Riconciliazione:** dopo timeout API, il retry non duplica fornitori o spese.
+- **Conflitto VAT/nome:** se il VAT matcha un fornitore con nome diverso, blocco
+  con richiesta revisione — nessuna auto-associazione erronea.
+- **Cache esplorativa:** match solo esplorativo non autorizza auto-associazione.
+- **Timeout:** `_pipeline_body` non bloccava mai oltre 300s totali.
+- **.gitignore:** `landing/` non più tracciato.
+
+### Security
+
+- Nessuna modifica alla gestione chiavi API o dati sensibili.
+
+## [0.1.0] — 2026-08-16
+
+### Added
+
+- **Deterministic SDI XML parser** (`parse_sdi_xml`) — zero LLM calls, zero tokens, zero hallucinations.
+  Parses CedentePrestatore, DatiGeneraliDocumento, DatiRiepilogo nativamente.
+  Bypasses Factum Parse API entirely for `.xml` files.
+- **Reverse charge detection** — distinguishes real reverse charge (N6.x codes / foreign supplier with
+  zero VAT) from exempt/flat-rate regimes (N2.2, N4) that also have VAT=0 but are NOT reverse charge.
+- **Nature tag audit trail** — `raw["nature"]` list in parser output for traceability.
+- **Heuristic regex fallback for amounts** (`_fallback_amount_from_text`) — extracts totals from raw
+  PDF text when Factum API returns null amounts. Multi-lingual patterns (EN/DE/IT).
+- **Anti-zero circuit breaker** — blocks expense creation on FIC when `amount_net <= 0`.
+- **Currency conversion via BCE** (`convert_currency`) — Frankfurter API with 6-hour in-memory cache.
+- **Attachment upload to FIC** — PDF/PNG/JPG attached to expense in a single API call.
+
+### Changed
+
+- **Breaking:** `is_reverse_charge` no longer equals `vat_amount == 0.0`. Now uses N6.x codes +
+  foreign supplier logic. VAT=0 is necessary but not sufficient.
+- **Pipeline:** `.xml` files bypass Factum API entirely (local parsing only).
+- **Archiver:** tree hierarchy `archiviate/YYYY/MM/` with collision-resilient naming.
+- **Queue:** dual-ID tracking (`fic_expense_id` + `fic_self_invoice_id`) with automatic v1→v2 migration.
+
+### Fixed
+
+- Deduplication retry: `search_document` pre-check prevents double-creation on timeout/retry.
+- FIC entity endpoints: correct `/entities/suppliers` sub-path.
+- TD17 payload: exact amounts in `items_list` and `received_documents`.
+- Company info payload: correct header propagation in `verify` command.
+
 ## [0.1.0] — 2026-08-16
 
 ### Added
